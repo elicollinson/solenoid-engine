@@ -1,0 +1,69 @@
+{
+  "name": "@elicollinson/solenoid-engine",
+  "version": "0.1.0",
+  "description": "Headless agent runtime: core loop, sessions, mid-turn checkpoints, subagents, AG-UI 1.0, and lazy-pooled MCP",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./core": {
+      "types": "./dist/core/index.d.ts",
+      "import": "./dist/core/index.js"
+    },
+    "./harness": {
+      "types": "./dist/harness/index.d.ts",
+      "import": "./dist/harness/index.js"
+    },
+    "./mcp": {
+      "types": "./dist/mcp/index.d.ts",
+      "import": "./dist/mcp/index.js"
+    },
+    "./tools": {
+      "types": "./dist/tools/index.d.ts",
+      "import": "./dist/tools/index.js"
+    },
+    "./display": {
+      "types": "./dist/display/index.d.ts",
+      "import": "./dist/display/index.js"
+    },
+    "./config": {
+      "types": "./dist/config/index.d.ts",
+      "import": "./dist/config/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "bun run build",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check src",
+    "lint:fix": "biome check --write src",
+    "test": "bun test tests/core tests/harness tests/mcp tests/display",
+    "eval": "bun run evals/run.ts",
+    "verify": "bun run lint && bun run typecheck && bun test tests/core tests/harness tests/mcp tests/display && bun run build"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@ag-ui/core": "1.0.3",
+    "@arizeai/openinference-semantic-conventions": "^2",
+    "@elicollinson/solenoid-security": "file:../solenoid-security",
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "@opentelemetry/api": "^1.9.0",
+    "openai": "^6",
+    "zod": "^4"
+  },
+  "devDependencies": {
+    "@anthropic-ai/sdk": "^1.12.0",
+    "@biomejs/biome": "^1.9.0",
+    "bun-types": "^1.1.0",
+    "typescript": "^5.7.3"
+  }
+}

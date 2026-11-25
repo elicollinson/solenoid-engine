@@ -1,0 +1,1 @@
+{"version":3,"file":"stall.d.ts","sourceRoot":"","sources":["../../src/core/stall.ts"],"names":[],"mappings":"AAiBA,MAAM,WAAW,WAAW;IAC1B,WAAW,EAAE,MAAM,CAAC;IACpB,MAAM,EAAE,MAAM,CAAC;IACf,yEAAyE;IACzE,QAAQ,CAAC,EAAE,MAAM,CAAC;CACnB;AAED,wBAAgB,iBAAiB,CAAC,MAAM,EAAE,WAAW,EAAE,KAAK,GAAE,OAAO,KAAa,GAAG,OAAO,KAAK,CAuEhG"}
