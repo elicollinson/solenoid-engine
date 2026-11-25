@@ -93,7 +93,9 @@ export class PromptInjectionScreeningError extends Error {
   }
 }
 
-export function isPromptInjectionDetectedError(error: unknown): error is PromptInjectionDetectedError {
+export function isPromptInjectionDetectedError(
+  error: unknown
+): error is PromptInjectionDetectedError {
   return error instanceof PromptInjectionDetectedError;
 }
 

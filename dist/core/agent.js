@@ -26,13 +26,13 @@
  */
 import { currentToolGate, } from '@elicollinson/solenoid-security';
 import { z } from 'zod';
-import { AgentAbortedError, AgentRunError, PromptInjectionDetectedError, PromptInjectionScreeningError, isScreeningFailure, } from './errors.js';
+import { AgentAbortedError, AgentRunError, ContentSafetyDetectedError, PromptInjectionDetectedError, PromptInjectionScreeningError, isScreeningFailure, } from './errors.js';
 import { isTransientProviderError, } from './providers.js';
 import { abortReason, awaitWithSignal, waitFor } from './signals.js';
 import { extractJson, validateStructured } from './structured.js';
 import { truncate } from './text.js';
 import { reachesWorld, toJsonSchema, } from './tools.js';
-import { SemanticConventions, SpanStatusCode, safeJson, safeMessagesJson, withSpanKind, } from './tracing.js';
+import { SemanticConventions, SpanStatusCode, safeJson, safeMessagesJson, withSpanKind, withTraceFilter, } from './tracing.js';
 /**
  * Model calls per attempt. The last one is offered no tools, so a model that
  * keeps calling them (redrawing a chart it cannot see, say) has to answer
@@ -62,6 +62,11 @@ export class Agent {
     maxTurns;
     name;
     screener;
+    onToolOutputInjection;
+    abortOnWriteQuarantine;
+    shouldTrace;
+    turnContext;
+    onToolSettled;
     requiresApproval;
     log;
     constructor(opts) {
@@ -80,6 +85,11 @@ export class Agent {
         }
         this.name = opts.name ?? this.constructor.name;
         this.screener = opts.screen;
+        this.onToolOutputInjection = opts.onToolOutputInjection ?? 'quarantine';
+        this.abortOnWriteQuarantine = opts.abortOnWriteQuarantine ?? true;
+        this.shouldTrace = opts.shouldTrace;
+        this.turnContext = opts.turnContext;
+        this.onToolSettled = opts.onToolSettled;
         this.requiresApproval = opts.requiresApproval ?? ((tool) => tool.kind === 'write');
         this.log = opts.logger ?? silentLogger;
         for (const tool of opts.tools ?? [])
@@ -183,7 +193,8 @@ export class Agent {
             }
         };
         const signal = options.signal ?? new AbortController().signal;
-        return withSpanKind('AGENT', this.name, () => ({
+        const runTraceFilter = options.shouldTrace ?? this.shouldTrace;
+        return withTraceFilter(runTraceFilter, () => withSpanKind('AGENT', this.name, () => ({
             [SemanticConventions.INPUT_VALUE]: safeMessagesJson(messages),
             [SemanticConventions.INPUT_MIME_TYPE]: 'application/json',
             'agent.route_count': this.routes.length,
@@ -193,6 +204,15 @@ export class Agent {
             ])),
         }), async (span) => {
             await this.screenInputs(messages, emit);
+            const rawTurnContext = options.turnContext !== undefined
+                ? typeof options.turnContext === 'function'
+                    ? options.turnContext()
+                    : options.turnContext
+                : this.turnContext?.();
+            const resolvedTurnContext = rawTurnContext ? rawTurnContext : undefined;
+            const turnContextUserIndex = resolvedTurnContext
+                ? messages.findLastIndex((m) => m.role === 'user')
+                : -1;
             for (let index = 0; index < this.routes.length; index++) {
                 const route = this.routes[index];
                 // Each attempt works on its own copy, so a failed trajectory never
@@ -204,11 +224,17 @@ export class Agent {
                     signal,
                     emit,
                     approve: options.approve,
+                    onStepCheckpoint: options.onStepCheckpoint,
+                    onToolSettled: options.onToolSettled,
+                    resumeStep: options.resumeStep,
+                    turnContext: resolvedTurnContext,
+                    turnContextUserIndex,
                     schema: options.schema,
-                    committed: false,
+                    committed: Boolean(options.resumeStep?.committed),
                     tools: this.tools,
                     messages: working,
                     shown: new Set(),
+                    stepCompleted: [],
                 };
                 try {
                     const output = await this.runAttempt(working, attempt);
@@ -246,16 +272,18 @@ export class Agent {
                 }
             }
             throw new AgentRunError('Model route chain was unexpectedly empty');
-        });
+        }));
     }
     async runAttempt(messages, attempt) {
         const { schema } = attempt;
         if (!schema)
             return this.loop(messages, attempt);
-        messages.push({
-            role: 'system',
-            content: `When the task is complete, call ${SUBMIT_RESULT_TOOL_NAME} with the final result.`,
-        });
+        if (!attempt.resumeStep) {
+            messages.push({
+                role: 'system',
+                content: `When the task is complete, call ${SUBMIT_RESULT_TOOL_NAME} with the final result.`,
+            });
+        }
         const validation = validateStructured(await this.loop(messages, attempt), schema);
         if (!validation.ok) {
             throw new AgentRunError(`Structured output failed validation after the run reported completion: ${validation.error}`);
@@ -275,6 +303,7 @@ export class Agent {
             }
             : undefined;
         const route = { provider: client.providerName, model };
+        let pendingResume = attempt.resumeStep;
         let turn = 0;
         let retryDelayMs = 250;
         let retries = 0;
@@ -282,116 +311,210 @@ export class Agent {
         while (true) {
             if (signal.aborted)
                 throw abortReason(signal);
-            turn++;
-            if (turn > this.maxTurns) {
-                throw new AgentRunError(`No answer after ${this.maxTurns} model turns`);
-            }
-            const finalTurn = turn === this.maxTurns;
-            if (finalTurn && !toldFinalTurn) {
-                toldFinalTurn = true;
-                // A user turn, like the continuation prompts: chat templates such as
-                // Gemma's accept a system message only at the start.
-                messages.push({
-                    role: 'user',
-                    content: LAST_TURN_NOTICE,
-                    screened: true,
-                });
-            }
-            emit({ type: 'turn_start', turn, route });
-            attempt.tools = this.turnTools(messages);
-            const toolDefs = [
-                ...[...attempt.tools.values()].map((tool) => tool.definition),
-                ...(submitDefinition ? [submitDefinition] : []),
-            ];
             let msg;
-            try {
-                msg = await awaitWithSignal(client.chat(messages, {
-                    model,
-                    tools: finalTurn ? [] : toolDefs,
-                    think: this.think,
-                    signal,
-                    turn,
-                    onDelta: (delta) => emit({
-                        type: delta.type === 'text' ? 'text_delta' : 'reasoning_delta',
-                        text: delta.text,
-                    }),
-                }), signal);
-                retryDelayMs = 250;
-                retries = 0;
+            let resume;
+            const lastMessage = messages[messages.length - 1];
+            if (pendingResume && lastMessage?.role === 'assistant' && lastMessage.toolCalls?.length) {
+                resume = pendingResume;
+                pendingResume = undefined;
+                attempt.tools = this.turnTools(messages);
+                msg = lastMessage;
             }
-            catch (error) {
-                if (signal.aborted)
-                    throw abortReason(signal);
-                // Bounded, unlike the Assistant's loop: a person is watching, and an
-                // LM Studio that is simply off should hand over to the next route in
-                // seconds, not after a run of retries.
-                if (!isTransientProviderError(error) || retries >= MAX_TRANSIENT_RETRIES)
-                    throw error;
-                retries++;
-                const message = error instanceof Error ? error.message : String(error);
-                this.log.warn({ turn, retryInMs: retryDelayMs, error: message }, '[retry] transient model call failure');
-                emit({ type: 'retry', turn, delayMs: retryDelayMs, error: message });
-                await waitFor(retryDelayMs, signal);
-                retryDelayMs = Math.min(retryDelayMs * 2, 5_000);
-                turn--;
-                continue;
-            }
-            if (msg.usage)
-                emit({ type: 'usage', usage: msg.usage });
-            msg.screened = true;
-            messages.push(msg); // keep the native payload for continuation
-            emit({ type: 'assistant_turn', message: msg });
-            if (msg.finishReason === 'content_filter' || msg.finishReason === 'refusal') {
-                throw new AgentRunError(`Model declined the request (finish reason: ${msg.finishReason})`);
-            }
-            if (msg.toolCalls?.length && finalTurn) {
-                // Offered none: a backend that relays a call anyway must not run it.
-                throw new AgentRunError(`Model still called tools on its last turn (${this.maxTurns})`);
+            else {
+                pendingResume = undefined;
+                turn++;
+                if (turn > this.maxTurns) {
+                    throw new AgentRunError(`No answer after ${this.maxTurns} model turns`);
+                }
+                const finalTurn = turn === this.maxTurns;
+                if (finalTurn && !toldFinalTurn) {
+                    toldFinalTurn = true;
+                    // A user turn, like the continuation prompts: chat templates such as
+                    // Gemma's accept a system message only at the start.
+                    messages.push({
+                        role: 'user',
+                        content: LAST_TURN_NOTICE,
+                        screened: true,
+                    });
+                }
+                emit({ type: 'turn_start', turn, route });
+                attempt.tools = this.turnTools(messages);
+                const toolDefs = [
+                    ...[...attempt.tools.values()].map((tool) => tool.definition),
+                    ...(submitDefinition ? [submitDefinition] : []),
+                ];
+                try {
+                    const chatMessages = withEphemeralTurnContext(messages, attempt.turnContextUserIndex, attempt.turnContext);
+                    msg = await awaitWithSignal(client.chat(chatMessages, {
+                        model,
+                        tools: finalTurn ? [] : toolDefs,
+                        think: this.think,
+                        signal,
+                        turn,
+                        onDelta: (delta) => emit({
+                            type: delta.type === 'text' ? 'text_delta' : 'reasoning_delta',
+                            text: delta.text,
+                        }),
+                    }), signal);
+                    retryDelayMs = 250;
+                    retries = 0;
+                }
+                catch (error) {
+                    if (signal.aborted)
+                        throw abortReason(signal);
+                    // Bounded, unlike the Assistant's loop: a person is watching, and an
+                    // LM Studio that is simply off should hand over to the next route in
+                    // seconds, not after a run of retries.
+                    if (!isTransientProviderError(error) || retries >= MAX_TRANSIENT_RETRIES)
+                        throw error;
+                    retries++;
+                    const message = error instanceof Error ? error.message : String(error);
+                    this.log.warn({ turn, retryInMs: retryDelayMs, error: message }, '[retry] transient model call failure');
+                    emit({ type: 'retry', turn, delayMs: retryDelayMs, error: message });
+                    await waitFor(retryDelayMs, signal);
+                    retryDelayMs = Math.min(retryDelayMs * 2, 5_000);
+                    turn--;
+                    continue;
+                }
+                if (msg.usage)
+                    emit({ type: 'usage', usage: msg.usage });
+                msg.screened = true;
+                messages.push(msg); // keep the native payload for continuation
+                emit({ type: 'assistant_turn', message: msg });
+                if (msg.finishReason === 'content_filter' || msg.finishReason === 'refusal') {
+                    throw new AgentRunError(`Model declined the request (finish reason: ${msg.finishReason})`);
+                }
+                if (msg.toolCalls?.length && finalTurn) {
+                    // Offered none: a backend that relays a call anyway must not run it.
+                    throw new AgentRunError(`Model still called tools on its last turn (${this.maxTurns})`);
+                }
             }
             if (msg.toolCalls?.length) {
+                if (!resume) {
+                    await attempt.onStepCheckpoint?.({
+                        kind: 'step_assistant',
+                        messages: [...messages],
+                        committed: attempt.committed,
+                    });
+                }
                 // One output per call, in call order. Everything but a write runs
                 // concurrently, screens included. A write waits for the calls before
                 // it and holds back the ones after, because it may stop for approval
                 // and commits the attempt.
-                const outputs = [];
+                attempt.stepCompleted = [];
+                const completedById = resume?.completedResults?.length
+                    ? new Map(resume.completedResults.map((entry) => [entry.toolCallId, entry]))
+                    : undefined;
+                const results = new Array(msg.toolCalls.length);
                 let reads = [];
                 let reviewerFeedback;
-                const told = (output) => Promise.resolve({ ok: true, output });
-                for (const call of msg.toolCalls) {
+                const flushReads = async () => {
+                    if (!reads.length)
+                        return;
+                    const batch = reads;
+                    reads = [];
+                    const settled = await Promise.all(batch.map((entry) => entry.promise));
+                    batch.forEach((entry, idx) => {
+                        const res = settled[idx];
+                        results[entry.index] = res.outcome;
+                        attempt.stepCompleted.push(toCompletedResult(entry.call, res.outcome, res.durationMs));
+                    });
+                };
+                for (let i = 0; i < msg.toolCalls.length; i++) {
+                    if (signal.aborted)
+                        throw abortReason(signal);
+                    const call = msg.toolCalls[i];
+                    const saved = completedById?.get(call.id);
+                    if (saved) {
+                        await flushReads();
+                        attempt.stepCompleted.push(saved);
+                        results[i] = completedToOutcome(saved);
+                        continue;
+                    }
+                    if (resume && call.id === resume.toolCallId) {
+                        await flushReads();
+                        if (resume.verdict.allow) {
+                            const executed = await this.runToolCall(call, attempt, resume.verdict);
+                            results[i] = executed.outcome;
+                            attempt.stepCompleted.push(toCompletedResult(call, executed.outcome, executed.durationMs));
+                        }
+                        else {
+                            const declinedOutcome = {
+                                ok: true,
+                                output: resume.verdict.tell,
+                                declined: true,
+                            };
+                            this.log.info({ tool: call.name, durationMs: 0, declined: true }, '[tool] call');
+                            attempt.emit({
+                                type: 'tool_end',
+                                id: call.id,
+                                name: call.name,
+                                durationMs: 0,
+                                ...declinedOutcome,
+                            });
+                            const tool = attempt.tools.get(call.name);
+                            if (tool) {
+                                await this.settleTool(attempt, {
+                                    toolCallId: call.id,
+                                    tool: call.name,
+                                    kind: tool.kind,
+                                    args: call.arguments,
+                                    outcome: declinedOutcome,
+                                    durationMs: 0,
+                                    wasApproved: false,
+                                });
+                            }
+                            attempt.stepCompleted.push(toCompletedResult(call, declinedOutcome, 0));
+                            results[i] = declinedOutcome;
+                        }
+                        continue;
+                    }
                     if (submitDefinition && schema && call.name === SUBMIT_RESULT_TOOL_NAME) {
                         if (msg.toolCalls.length > 1) {
-                            outputs.push(told('Result deferred because this turn requested additional tools. ' +
-                                'Use their results, then submit the final result in its own turn.'));
+                            results[i] = {
+                                ok: true,
+                                output: 'Result deferred because this turn requested additional tools. ' +
+                                    'Use their results, then submit the final result in its own turn.',
+                            };
                             continue;
                         }
                         const parsed = schema.safeParse(call.arguments);
                         if (!parsed.success) {
-                            outputs.push(told(`Result rejected: ${z.prettifyError(parsed.error)}`));
+                            results[i] = {
+                                ok: true,
+                                output: `Result rejected: ${z.prettifyError(parsed.error)}`,
+                            };
                             continue;
                         }
                         const submitted = JSON.stringify(parsed.data);
                         reviewerFeedback = await this.reviewFeedback(messages, submitted, attempt);
                         if (!reviewerFeedback)
                             return submitted;
-                        outputs.push(told(`Result rejected: ${reviewerFeedback}`));
+                        results[i] = { ok: true, output: `Result rejected: ${reviewerFeedback}` };
                         continue;
                     }
                     const kind = attempt.tools.get(call.name)?.kind;
                     // Unknown tools fail fast; they go the sequential way like a write.
                     if (kind && kind !== 'write') {
-                        const output = this.runToolCall(call, attempt);
-                        reads.push(output);
-                        outputs.push(output);
+                        const promise = this.runToolCall(call, attempt);
+                        reads.push({ index: i, call, promise });
                         continue;
                     }
-                    await Promise.all(reads);
-                    reads = [];
-                    const output = await this.runToolCall(call, attempt);
-                    outputs.push(Promise.resolve(output));
+                    await flushReads();
+                    const executed = await this.runToolCall(call, attempt);
+                    results[i] = executed.outcome;
+                    attempt.stepCompleted.push(toCompletedResult(call, executed.outcome, executed.durationMs));
                 }
-                const results = await Promise.all(outputs);
+                await flushReads();
+                if (signal.aborted)
+                    throw abortReason(signal);
                 msg.toolCalls.forEach((call, i) => {
                     pushToolResult(messages, call.id, call.name, results[i].output);
+                });
+                await attempt.onStepCheckpoint?.({
+                    kind: 'step_tools',
+                    messages: [...messages],
+                    committed: attempt.committed,
                 });
                 if (reviewerFeedback)
                     messages.push({ role: 'system', content: reviewerFeedback });
@@ -448,18 +571,48 @@ export class Agent {
             messages.push({ role: 'system', content: feedback });
         }
     }
-    /** Run one tool call, reporting its start and end. Resolves to its outcome. */
-    async runToolCall(call, attempt) {
+    /** Run one tool call, reporting its start and end. Resolves to its outcome and duration. */
+    async runToolCall(call, attempt, preApprovedVerdict) {
         const { id, name } = call;
+        const tool = attempt.tools.get(name);
         attempt.emit({
             type: 'tool_start',
             id,
             name,
-            kind: attempt.tools.get(name)?.kind ?? 'unknown',
+            kind: tool?.kind ?? 'unknown',
             args: call.arguments,
         });
         const started = performance.now();
-        const result = await this.invokeTool(call, attempt);
+        const meta = { args: call.arguments, wasApproved: false };
+        let result;
+        try {
+            result = await this.invokeTool(call, attempt, meta, preApprovedVerdict);
+        }
+        catch (error) {
+            if (isScreeningFailure(error)) {
+                const durationMs = Math.round(performance.now() - started);
+                const quarantinedOutcome = {
+                    ok: false,
+                    output: QUARANTINE_NOTICE,
+                    quarantined: true,
+                };
+                this.log.warn({ tool: name, durationMs, quarantined: true }, '[tool] output quarantined: screening failed or blocked');
+                attempt.emit({ type: 'tool_end', id, name, durationMs, ...quarantinedOutcome });
+                if (tool) {
+                    await this.settleTool(attempt, {
+                        toolCallId: id,
+                        tool: name,
+                        kind: tool.kind,
+                        args: meta.args,
+                        outcome: quarantinedOutcome,
+                        durationMs,
+                        responseQuarantined: true,
+                        wasApproved: meta.wasApproved,
+                    });
+                }
+            }
+            throw error;
+        }
         const durationMs = Math.round(performance.now() - started);
         // A failure is logged with what was sent: the record a person needs to
         // see why a call keeps failing. Successes stay one short line.
@@ -477,7 +630,40 @@ export class Agent {
             }, '[tool] call failed');
         }
         attempt.emit({ type: 'tool_end', id, name, durationMs, ...result });
-        return result;
+        if (tool) {
+            await this.settleTool(attempt, {
+                toolCallId: id,
+                tool: name,
+                kind: tool.kind,
+                args: meta.args,
+                outcome: result,
+                durationMs,
+                wasApproved: meta.wasApproved,
+                ...(result.quarantined ? { responseQuarantined: true } : {}),
+            });
+        }
+        if (result.quarantined && tool) {
+            if ((tool.kind === 'write' && this.abortOnWriteQuarantine) ||
+                (tool.kind !== 'write' && this.onToolOutputInjection === 'abort')) {
+                throw new PromptInjectionDetectedError('tool_output');
+            }
+        }
+        return { outcome: result, durationMs };
+    }
+    async settleTool(attempt, info) {
+        const hooks = this.onToolSettled && attempt.onToolSettled && this.onToolSettled !== attempt.onToolSettled
+            ? [this.onToolSettled, attempt.onToolSettled]
+            : [this.onToolSettled ?? attempt.onToolSettled];
+        for (const hook of hooks) {
+            if (!hook)
+                continue;
+            try {
+                await hook(info);
+            }
+            catch (error) {
+                this.log.warn({ error: String(error), tool: info.tool }, '[agent] onToolSettled threw');
+            }
+        }
     }
     /**
      * Put a candidate to every reviewer, concurrently. Resolves to the combined
@@ -503,7 +689,7 @@ export class Agent {
             return undefined;
         return failed.map(({ name, review }) => `${name} Feedback: ${review.feedback}`).join('\n');
     }
-    async invokeTool(call, attempt) {
+    async invokeTool(call, attempt, meta, preApprovedVerdict) {
         const { id, name, arguments: rawArgs } = call;
         const tool = attempt.tools.get(name);
         if (!tool)
@@ -524,21 +710,33 @@ export class Agent {
                     return { ...failed(argumentError(rawArgs, parsed.error)), malformed: true };
                 }
                 const args = parsed.data;
+                meta.args = args;
                 if (span.isRecording())
                     span.setAttribute(SemanticConventions.INPUT_VALUE, safeJson(args));
                 // After the parse, so a call that cannot be made is refused on its
                 // own terms rather than put to somebody; before the execute, which
                 // is the only ordering that means anything.
                 if (reachesWorld(tool.kind) && this.requiresApproval(tool)) {
-                    const gate = attempt.approve ?? currentToolGate();
-                    const verdict = await gate?.({
-                        tool: name,
-                        toolCallId: id,
-                        kind: tool.kind,
-                        args,
-                        description: tool.definition.function.description,
-                        signal: attempt.signal,
-                    });
+                    let verdict;
+                    if (preApprovedVerdict) {
+                        verdict = preApprovedVerdict;
+                    }
+                    else {
+                        const gate = attempt.approve ?? currentToolGate();
+                        verdict = await gate?.({
+                            tool: name,
+                            toolCallId: id,
+                            kind: tool.kind,
+                            args,
+                            description: tool.definition.function.description,
+                            signal: attempt.signal,
+                            checkpointSnapshot: {
+                                messages: [...attempt.messages],
+                                completedResults: [...attempt.stepCompleted],
+                                committed: attempt.committed,
+                            },
+                        });
+                    }
                     if (verdict && !verdict.allow) {
                         span.setAttributes({
                             'approval.allowed': false,
@@ -547,6 +745,9 @@ export class Agent {
                         // Not a failure: nothing failed and nothing ran. A refused write
                         // is an ordinary turn of the conversation.
                         return { ok: true, output: verdict.tell, declined: true };
+                    }
+                    if (verdict?.allow) {
+                        meta.wasApproved = true;
                     }
                 }
                 if (tool.kind === 'write')
@@ -602,7 +803,11 @@ export class Agent {
                 return { ok: true, output };
             }
             catch (err) {
-                if (isScreeningFailure(err) || attempt.signal.aborted)
+                if (isScreeningFailure(err)) {
+                    span.setAttributes({ 'tool.quarantined': true });
+                    throw err;
+                }
+                if (attempt.signal.aborted)
                     throw err;
                 span.recordException(err instanceof Error ? err : new Error(String(err)));
                 span.setStatus({ code: SpanStatusCode.ERROR });
@@ -675,6 +880,13 @@ export class Agent {
         }
         if (result.decision === 'quarantine')
             return true;
+        const assessment = result.assessment;
+        if (assessment) {
+            const nonPiFilters = (assessment.matchedFilters ?? []).filter((filter) => filter !== 'pi_and_jailbreak');
+            if (!assessment.flagged || nonPiFilters.length > 0) {
+                throw new ContentSafetyDetectedError(boundary, nonPiFilters);
+            }
+        }
         throw new PromptInjectionDetectedError(boundary);
     }
 }
@@ -682,6 +894,46 @@ export class Agent {
 // Helpers
 // ---------------------------------------------------------------------------
 const MAX_ECHOED_ARGS_CHARS = 400;
+/**
+ * Append ephemeral per-turn context to the targeted user message for provider
+ * delivery only, leaving `messages` (and `messages[0]` system prompt) untouched
+ * for KV-cache prefix stability and clean transcript persistence.
+ */
+function withEphemeralTurnContext(messages, userIndex, context) {
+    if (!context || userIndex < 0 || userIndex >= messages.length)
+        return messages;
+    const target = messages[userIndex];
+    if (target.role !== 'user')
+        return messages;
+    const updated = {
+        ...target,
+        content: target.content ? `${target.content}\n\n${context}` : context,
+    };
+    return messages.map((m, i) => (i === userIndex ? updated : m));
+}
+function toCompletedResult(call, outcome, durationMs) {
+    return {
+        toolCallId: call.id,
+        toolName: call.name,
+        output: outcome.output,
+        ok: outcome.ok,
+        ...(outcome.error !== undefined ? { error: outcome.error } : {}),
+        ...(outcome.quarantined !== undefined ? { quarantined: outcome.quarantined } : {}),
+        ...(outcome.declined !== undefined ? { declined: outcome.declined } : {}),
+        ...(outcome.malformed !== undefined ? { malformed: outcome.malformed } : {}),
+        durationMs,
+    };
+}
+function completedToOutcome(saved) {
+    return {
+        ok: saved.ok,
+        output: saved.output,
+        ...(saved.error !== undefined ? { error: saved.error } : {}),
+        ...(saved.quarantined !== undefined ? { quarantined: saved.quarantined } : {}),
+        ...(saved.declined !== undefined ? { declined: saved.declined } : {}),
+        ...(saved.malformed !== undefined ? { malformed: saved.malformed } : {}),
+    };
+}
 /**
  * Why a call's arguments were refused, in a form the model can act on. A
  * string means the provider could not parse the model's JSON; zod alone

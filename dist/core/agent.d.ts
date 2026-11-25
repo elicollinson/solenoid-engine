@@ -165,6 +165,11 @@ export declare class Agent {
     private readonly maxTurns;
     private readonly name;
     private readonly screener?;
+    private readonly onToolOutputInjection;
+    private readonly abortOnWriteQuarantine;
+    private readonly shouldTrace?;
+    private readonly turnContext?;
+    private readonly onToolSettled?;
     private readonly requiresApproval;
     private readonly log;
     constructor(opts: AgentOptions);
@@ -200,8 +205,9 @@ export declare class Agent {
     private runTraced;
     private runAttempt;
     private loop;
-    /** Run one tool call, reporting its start and end. Resolves to its outcome. */
+    /** Run one tool call, reporting its start and end. Resolves to its outcome and duration. */
     private runToolCall;
+    private settleTool;
     /**
      * Put a candidate to every reviewer, concurrently. Resolves to the combined
      * feedback of those that failed it, or undefined when all passed.

@@ -44,26 +44,47 @@ export interface McpManagerOptions {
  * - If `toolName` already starts with `${serverName}_` or `${serverName}-`, returns `toolName` unchanged.
  * - Otherwise returns `${serverName}_${toolName}`.
  */
-export declare function mcpToolName(_serverName: string, _toolName: string): string;
+export declare function mcpToolName(serverName: string, toolName: string): string;
 export declare class McpManager {
-    private clients;
+    private readonly defaultIdleTtlMs;
+    private readonly createClient;
+    private readonly now;
+    private readonly logger;
+    private readonly configs;
+    private readonly pool;
+    private readonly inflight;
     private tools;
-    constructor(_options?: McpManagerOptions);
+    private generation;
+    constructor(options?: McpManagerOptions);
     /** Register server configs for lazy on-demand connection (zero boot I/O). */
-    configure(_servers: Record<string, LazyMcpServerConfig>): void;
+    configure(servers: Record<string, LazyMcpServerConfig>): void;
     /** Create lazy AgentTools for a server whose specs are known upfront (connects on first call). */
-    registerLazyTools(_serverName: string, _specs: readonly McpToolSpec[]): AgentTool[];
+    registerLazyTools(serverName: string, specs: readonly McpToolSpec[]): AgentTool[];
     /** Lazily connect to a configured server and discover its tools. */
-    discoverTools(_serverName: string): Promise<AgentTool[]>;
+    discoverTools(serverName: string): Promise<AgentTool[]>;
     /** Whether a configured server currently has an active pooled connection. */
-    isConnected(_serverName: string): boolean;
+    isConnected(serverName: string): boolean;
     /** Close any pooled server connections idle past their TTL. Returns disconnected server names. */
-    disconnectIdle(_now?: number): Promise<string[]>;
+    disconnectIdle(now?: number): Promise<string[]>;
     /** Connect to every configured server, concurrently. Returns the names that failed. */
-    initialize(servers: Record<string, McpServer>): Promise<string[]>;
-    private connectServer;
-    /** Every discovered tool, in server order. */
+    initialize(servers: Record<string, LazyMcpServerConfig>): Promise<string[]>;
+    /** Every registered or discovered tool, in registration order. */
     getAgentTools(): AgentTool[];
     close(): Promise<void>;
+    private fetchServerTools;
+    private getClient;
+    private connectSingleFlight;
+    private touch;
+    private evictClient;
+    private safeClose;
+    private recordTools;
+    /**
+     * One remote tool as an AgentTool. Built by hand rather than through
+     * defineTool: a remote server's description is that server's text, not ours,
+     * and must never be registered as authored text the injection screen would
+     * subtract. The argument schema is permissive because the server validates
+     * its own arguments.
+     */
+    private buildPooledTool;
 }
 //# sourceMappingURL=manager.d.ts.map

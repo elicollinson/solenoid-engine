@@ -13,7 +13,7 @@
  * data, arrive through `tools` and `toolGroups`; the harness never imports
  * them.
  */
-import { authoredText, type ToolVerdict } from '@elicollinson/solenoid-security';
+import { type ToolVerdict, authoredText } from '@elicollinson/solenoid-security';
 import {
   type AgentTool,
   type ApprovalHandler,
@@ -113,12 +113,14 @@ export function defineProfile(profile: AgentProfile): AgentProfile {
 }
 
 /**
- * What the agent holds from the start: the base tools less the excluded ones,
- * the profile's own, and the opener of its groups; with `readOnly`, no write
- * among them or in its groups. A name clash anywhere, group tools included,
- * is refused by Agent.addTool when the session opens.
+ * Resolve a profile's tools into its held tools, filtered tool groups, and full
+ * starting tool list (held + optional `open_tool_group` opener). With `readOnly`,
+ * write tools are stripped from held tools and groups, and empty groups are dropped.
  */
-export function profileTools(base: readonly AgentTool[], profile: AgentProfile): AgentTool[] {
+export function resolveProfileTools(
+  base: readonly AgentTool[],
+  profile: AgentProfile
+): { held: AgentTool[]; groups: ToolGroup[]; all: AgentTool[] } {
   const excluded = new Set(profile.exclude);
   const kept = base.filter((tool) => !excluded.delete(toolName(tool)));
   if (excluded.size) {
@@ -128,13 +130,24 @@ export function profileTools(base: readonly AgentTool[], profile: AgentProfile):
   }
   const allowed = (tools: readonly AgentTool[]) =>
     profile.readOnly ? tools.filter((tool) => tool.kind !== 'write') : [...tools];
+  const held = [...allowed(kept), ...allowed(profile.tools ?? [])];
   // Filtered before the opener is built, so its description and briefings
   // never name a write tool.
   const groups = (profile.toolGroups ?? [])
     .map((group) => ({ ...group, tools: allowed(group.tools) }))
     .filter((group) => group.tools.length);
   const opener = toolGroupOpener(groups);
-  return [...allowed(kept), ...allowed(profile.tools ?? []), ...(opener ? [opener] : [])];
+  return { held, groups, all: [...held, ...(opener ? [opener] : [])] };
+}
+
+/**
+ * What the agent holds from the start: the base tools less the excluded ones,
+ * the profile's own, and the opener of its groups; with `readOnly`, no write
+ * among them or in its groups. A name clash anywhere, group tools included,
+ * is refused by Agent.addTool when the session opens.
+ */
+export function profileTools(base: readonly AgentTool[], profile: AgentProfile): AgentTool[] {
+  return resolveProfileTools(base, profile).all;
 }
 
 /**

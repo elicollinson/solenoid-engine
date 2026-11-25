@@ -568,7 +568,44 @@ export class SqliteCheckpointStore implements CheckpointStore {
   }
 
   reconcileOrphaned(): Promise<ReconciledSession[]> {
-    return Promise.reject(new Error('Not implemented: SqliteCheckpointStore.reconcileOrphaned'));
+    const now = new Date().toISOString();
+    const tx = this.db.transaction((): ReconciledSession[] => {
+      const running = this.db
+        .query<{ id: string; status: SessionStatus }, []>(
+          "SELECT id, status FROM sessions WHERE status = 'running'"
+        )
+        .all();
+
+      const reconciled: ReconciledSession[] = [];
+      for (const row of running) {
+        const latest = this.db
+          .query<{ committed: number }, [string]>(
+            'SELECT committed FROM checkpoints WHERE session_id = ?1 ORDER BY seq DESC LIMIT 1'
+          )
+          .get(row.id);
+
+        const committed = Boolean(latest?.committed);
+        const newStatus: SessionStatus = committed ? 'failed' : 'idle';
+        const reason = committed
+          ? 'Session was left running after a crash with committed work that may have executed; marked failed to avoid replaying side effects.'
+          : 'Session was left running after an interruption before any write committed; safely marked idle.';
+
+        this.db
+          .query('UPDATE sessions SET status = ?1, updated_at = ?2 WHERE id = ?3')
+          .run(newStatus, now, row.id);
+
+        reconciled.push({
+          sessionId: row.id,
+          previousStatus: row.status,
+          newStatus,
+          committed,
+          reason,
+        });
+      }
+      return reconciled;
+    });
+
+    return Promise.resolve(tx());
   }
 
   delete(sessionId: string): Promise<void> {
@@ -1029,6 +1066,10 @@ export class CompositeCheckpointStore implements CheckpointStore {
       );
     }
     return Math.max(localCount, remoteCount);
+  }
+
+  async reconcileOrphaned(): Promise<ReconciledSession[]> {
+    return this.local.reconcileOrphaned();
   }
 
   async delete(sessionId: string): Promise<void> {

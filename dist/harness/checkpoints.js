@@ -285,7 +285,35 @@ export class SqliteCheckpointStore {
         return Promise.resolve(tx());
     }
     reconcileOrphaned() {
-        return Promise.reject(new Error('Not implemented: SqliteCheckpointStore.reconcileOrphaned'));
+        const now = new Date().toISOString();
+        const tx = this.db.transaction(() => {
+            const running = this.db
+                .query("SELECT id, status FROM sessions WHERE status = 'running'")
+                .all();
+            const reconciled = [];
+            for (const row of running) {
+                const latest = this.db
+                    .query('SELECT committed FROM checkpoints WHERE session_id = ?1 ORDER BY seq DESC LIMIT 1')
+                    .get(row.id);
+                const committed = Boolean(latest?.committed);
+                const newStatus = committed ? 'failed' : 'idle';
+                const reason = committed
+                    ? 'Session was left running after a crash with committed work that may have executed; marked failed to avoid replaying side effects.'
+                    : 'Session was left running after an interruption before any write committed; safely marked idle.';
+                this.db
+                    .query('UPDATE sessions SET status = ?1, updated_at = ?2 WHERE id = ?3')
+                    .run(newStatus, now, row.id);
+                reconciled.push({
+                    sessionId: row.id,
+                    previousStatus: row.status,
+                    newStatus,
+                    committed,
+                    reason,
+                });
+            }
+            return reconciled;
+        });
+        return Promise.resolve(tx());
     }
     delete(sessionId) {
         this.db.query('DELETE FROM sessions WHERE id = ?1').run(sessionId);
@@ -632,6 +660,9 @@ export class CompositeCheckpointStore {
             agentLogger.warn({ error: String(error), deviceId, newName }, '[checkpoints] remote Supabase device rename failed; local SQLite updated');
         }
         return Math.max(localCount, remoteCount);
+    }
+    async reconcileOrphaned() {
+        return this.local.reconcileOrphaned();
     }
     async delete(sessionId) {
         await this.local.delete(sessionId);

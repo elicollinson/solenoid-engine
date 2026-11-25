@@ -24,26 +24,9 @@
  * that the person's own rule decides, since it is their choice to be asked or
  * not, then the agent's. With no rule in either, the answer is ask.
  */
-import type { PERMISSION_MODES } from '../config/index.js';
+import { type PermissionMode, type WithPermissionsOptions } from '@elicollinson/solenoid-security';
 import type { ApprovalHandler } from '../core/index.js';
-export type PermissionMode = (typeof PERMISSION_MODES)[number];
-export type PermissionRules = Readonly<Record<string, PermissionMode>>;
-/**
- * A write tool's capability: its family, then `.write`. The family runs to
- * the first `_`, or failing one to the first `-`:
- *
- *   calendar_create              → calendar.write
- *   google-calendar_create_event → google-calendar.write (an MCP tool:
- *                                  `<server>_<tool>`, so the server)
- *   notion-create-pages          → notion.write
- *
- * Solenoid-Assistant names its own tools and MCP tools the same way, so a
- * rule written for one reads the same in the other. An MCP server whose name
- * holds a `_` splits early; name servers with `-`.
- */
-export declare function capabilityFor(tool: string): string;
-/** The person's and the agent's rules together (see the top of this file). */
-export declare function resolvePermission(person: PermissionRules, agent: PermissionRules, tool: string): PermissionMode;
+export { DEFAULT_PERMISSION_MODE, PERMISSION_MODES, capabilityFor, resolvePermission, resolveScopedPermission, type PermissionMode, type PermissionRules, type PermissionScope, type PermissionStore, type ResolvedPermission, type ScopedPermissionInput, type WithPermissionsOptions, } from '@elicollinson/solenoid-security';
 /** Put standing rules in front of `ask`: allow and deny are answered here, ask goes on. */
-export declare function withPermissions(permission: (tool: string) => PermissionMode, ask: ApprovalHandler): ApprovalHandler;
+export declare function withPermissions(permission: (tool: string) => PermissionMode, ask: ApprovalHandler, options?: WithPermissionsOptions): ApprovalHandler;
 //# sourceMappingURL=permissions.d.ts.map

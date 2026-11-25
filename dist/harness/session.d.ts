@@ -158,6 +158,9 @@ export declare class Session {
     private transcript;
     private thread;
     private readonly pending;
+    private readonly activeInterrupts;
+    private restoredPending;
+    private restoredCommitted;
     private closed;
     /**
      * Settles once the turn running now has ended and any news turn after it
@@ -200,25 +203,28 @@ export declare class Session {
     private run;
     private turn;
     private saveCheckpoint;
-    /** Pending interrupts restored from a durable Phase 2 `interrupt` checkpoint. */
+    /** Pending interrupts: both live active interrupts and any restored from a durable checkpoint. */
     get pendingInterrupts(): readonly PendingInterrupt[];
     /**
      * Append an externally-produced turn (e.g. Gemini Live voice or deferred subagent
      * write settlement) serialized behind the session's turn queue and persisted via
      * checkpoint with `metadata.solenoid.source`.
      */
-    appendExternalTurn(_input: ExternalTurnInput): Promise<void>;
+    appendExternalTurn(input: ExternalTurnInput): Promise<void>;
+    private commitExternalTurn;
     /**
      * Continue a session that was resumed from a durable Phase 2 `interrupt` checkpoint
      * after a process restart (no in-memory waiter exists).
      */
-    continueFromInterrupt(_entries: ResumeEntry[], _options: SendOptions): Promise<string>;
+    continueFromInterrupt(entries: ResumeEntry[], options: SendOptions): Promise<string>;
+    private runContinuedInterrupt;
     /** Answer interrupts the last run ended on. Each opens the run that continues it. */
     resume(entries: ResumeEntry[]): void;
     clear(): void;
     /**
-     * A write waiting on a person: end the AG-UI run with an interrupt, and
-     * hold the agent's call until `resume` answers it or the turn is stopped.
+     * A write waiting on a person: persist a durable interrupt checkpoint, end the
+     * AG-UI run with an interrupt, and hold the agent's call until `resume` answers
+     * it or the turn is stopped.
      */
     private interrupt;
 }

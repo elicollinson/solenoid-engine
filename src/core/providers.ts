@@ -282,6 +282,19 @@ export class OpenAICompatibleProvider implements ChatProvider {
     if (m.role === 'tool') {
       return { role: 'tool', tool_call_id: m.toolCallId ?? '', content: m.content };
     }
+    if (m.role === 'user' && m.images?.length) {
+      const parts: OpenAI.Chat.Completions.ChatCompletionContentPart[] = [];
+      if (m.content) {
+        parts.push({ type: 'text', text: m.content });
+      }
+      for (const img of m.images) {
+        parts.push({
+          type: 'image_url',
+          image_url: { url: `data:${img.mimeType};base64,${img.data}` },
+        });
+      }
+      return { role: 'user', content: parts };
+    }
     return { role: m.role, content: m.content };
   }
 }

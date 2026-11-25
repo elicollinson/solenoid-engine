@@ -94,6 +94,16 @@ export interface AgentProfile {
  */
 export declare function defineProfile(profile: AgentProfile): AgentProfile;
 /**
+ * Resolve a profile's tools into its held tools, filtered tool groups, and full
+ * starting tool list (held + optional `open_tool_group` opener). With `readOnly`,
+ * write tools are stripped from held tools and groups, and empty groups are dropped.
+ */
+export declare function resolveProfileTools(base: readonly AgentTool[], profile: AgentProfile): {
+    held: AgentTool[];
+    groups: ToolGroup[];
+    all: AgentTool[];
+};
+/**
  * What the agent holds from the start: the base tools less the excluded ones,
  * the profile's own, and the opener of its groups; with `readOnly`, no write
  * among them or in its groups. A name clash anywhere, group tools included,

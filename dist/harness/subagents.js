@@ -21,10 +21,19 @@
  */
 import { contentToText } from '@ag-ui/core';
 import { z } from 'zod';
-import { defineTool, truncate } from '../core/index.js';
+import { defineTool, toolName, truncate } from '../core/index.js';
 import { parseToolArgs, toolStatus } from './ag-ui/reducer.js';
 import { describeRunError } from './messages.js';
 import { SUBAGENT_NEWS, SUBAGENT_STARTED, SUBAGENT_STATUS } from './prompt.js';
+import { OPEN_TOOL_GROUP, toolGroupOpener } from './toolGroups.js';
+/** Subagent management tools that can never be granted to a child (depth stays strictly 1). */
+const SUBAGENT_TOOL_NAMES = new Set([
+    'spawn_subagent',
+    'subagent_summary',
+    'read_subagent_transcript',
+    'message_subagent',
+    'cancel_subagent',
+]);
 /** How many subagents one session may start. */
 const MAX_SUBAGENTS = 8;
 /** How many run at once; the rest wait their turn. */
@@ -57,29 +66,99 @@ export class SubagentManager {
         this.options = options;
     }
     spawn(name, task, spec) {
-        if (spec && !Array.isArray(spec)) {
-            throw new Error('Not implemented: SubagentManager.spawn with SpawnSubagentOptions');
-        }
-        const toolNames = spec;
         if (this.children.size >= MAX_SUBAGENTS) {
             throw new Error(`This session has started its limit of ${MAX_SUBAGENTS} subagents`);
         }
-        const available = new Map(this.options.tools.map((t) => [t.definition.function.name, t]));
-        const unknown = (toolNames ?? []).filter((n) => !available.has(n));
-        if (unknown.length) {
-            throw new Error(`Unknown tools ${unknown.join(', ')}; a subagent can have: ${[...available.keys()].join(', ')}`);
+        const opts = Array.isArray(spec) ? { tools: spec } : (spec ?? {});
+        const effectiveReadOnly = Boolean(this.options.readOnly || opts.readOnly);
+        const parentHeld = this.options.tools.filter((t) => {
+            const n = toolName(t);
+            return n !== OPEN_TOOL_GROUP && !SUBAGENT_TOOL_NAMES.has(n);
+        });
+        const parentGroups = this.options.toolGroups ?? [];
+        const hasExplicitScope = opts.tools !== undefined || opts.groups !== undefined;
+        let tools;
+        if (!hasExplicitScope) {
+            const held = effectiveReadOnly
+                ? parentHeld.filter((t) => t.kind !== 'write')
+                : [...parentHeld];
+            const scopedGroups = parentGroups
+                .map((group) => ({
+                ...group,
+                tools: effectiveReadOnly
+                    ? group.tools.filter((t) => t.kind !== 'write')
+                    : [...group.tools],
+            }))
+                .filter((group) => group.tools.length > 0);
+            const opener = toolGroupOpener(scopedGroups);
+            tools = [...held, ...(opener ? [opener] : [])];
         }
-        const tools = toolNames?.length
-            ? toolNames.map((n) => available.get(n))
-            : [...available.values()];
+        else {
+            const resolvable = new Map();
+            for (const tool of parentHeld) {
+                resolvable.set(toolName(tool), tool);
+            }
+            for (const group of parentGroups) {
+                for (const tool of group.tools) {
+                    const n = toolName(tool);
+                    if (n !== OPEN_TOOL_GROUP && !SUBAGENT_TOOL_NAMES.has(n) && !resolvable.has(n)) {
+                        resolvable.set(n, tool);
+                    }
+                }
+            }
+            const requestedTools = [];
+            if (opts.tools !== undefined) {
+                const unknown = opts.tools.filter((n) => !resolvable.has(n));
+                if (unknown.length) {
+                    const grantable = [...resolvable.values()]
+                        .filter((t) => !effectiveReadOnly || t.kind !== 'write')
+                        .map(toolName);
+                    throw new Error(`Unknown tools ${unknown.join(', ')}; a subagent can have: ${grantable.join(', ')}`);
+                }
+                for (const n of new Set(opts.tools)) {
+                    requestedTools.push(resolvable.get(n));
+                }
+                if (effectiveReadOnly) {
+                    const writes = requestedTools.filter((t) => t.kind === 'write');
+                    if (writes.length) {
+                        throw new Error(`Cannot grant write tools ${writes.map(toolName).join(', ')} to a read-only subagent`);
+                    }
+                }
+            }
+            let opener;
+            if (opts.groups !== undefined) {
+                const groupByName = new Map(parentGroups.map((g) => [g.name, g]));
+                const unknownGroups = opts.groups.filter((g) => !groupByName.has(g));
+                if (unknownGroups.length) {
+                    throw new Error(`Unknown tool groups ${unknownGroups.join(', ')}; available groups: ${[...groupByName.keys()].join(', ')}`);
+                }
+                const scopedGroups = [];
+                for (const groupName of new Set(opts.groups)) {
+                    const group = groupByName.get(groupName);
+                    const filtered = effectiveReadOnly
+                        ? group.tools.filter((t) => t.kind !== 'write')
+                        : [...group.tools];
+                    if (!filtered.length) {
+                        throw new Error(`Tool group "${groupName}" has no tools available for a read-only subagent`);
+                    }
+                    scopedGroups.push({ ...group, tools: filtered });
+                }
+                opener = toolGroupOpener(scopedGroups);
+            }
+            tools = [...requestedTools, ...(opener ? [opener] : [])];
+        }
+        const id = `sa-${this.next++}`;
         const child = {
-            id: `sa-${this.next++}`,
+            id,
             name,
             task,
             tools: tools.map((t) => t.definition.function.name),
             status: 'queued',
             steps: 0,
-            session: this.options.createSession(name, tools),
+            session: this.options.createSession(name, tools, {
+                readOnly: effectiveReadOnly,
+                subagentId: id,
+            }),
             controller: new AbortController(),
             settled: Promise.resolve(),
             inbox: [],
@@ -226,7 +305,8 @@ export class SubagentManager {
      * cancelled while it queued.
      */
     whenFree(child) {
-        if (this.running < MAX_RUNNING) {
+        const maxRunning = this.options.maxRunning ?? MAX_RUNNING;
+        if (this.running < maxRunning) {
             this.running++;
             child.status = 'running';
             return Promise.resolve(true);
@@ -357,13 +437,28 @@ function subagentTools(manager) {
                     .array(z.string())
                     .optional()
                     .describe('Only these of your tools, when it needs fewer than all'),
+                groups: z
+                    .array(z.string())
+                    .optional()
+                    .describe('Only these of your tool groups, when it needs a subset of groups'),
+                readOnly: z
+                    .boolean()
+                    .optional()
+                    .describe('When true, strip all write tools so the subagent can only read'),
             }),
-            execute: ({ name, task, tools }, context) => {
+            execute: ({ name, task, tools, groups, readOnly }, context) => {
                 const existing = manager.underWay(task);
                 if (existing)
                     return started(existing, 'A subagent is already on this task: this one.');
+                const spec = tools !== undefined || groups !== undefined || readOnly !== undefined
+                    ? {
+                        ...(tools !== undefined ? { tools } : {}),
+                        ...(groups !== undefined ? { groups } : {}),
+                        ...(readOnly !== undefined ? { readOnly } : {}),
+                    }
+                    : undefined;
+                const child = manager.spawn(name, task, spec);
                 context.commit();
-                const child = manager.spawn(name, task, tools);
                 return { ...started(child), tools: child.tools };
             },
         }),

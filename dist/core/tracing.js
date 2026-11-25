@@ -11,15 +11,39 @@
  *
  * Ported from Solenoid-Assistant src/core/tracing/.
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { OpenInferenceSpanKind, SemanticConventions, } from '@arizeai/openinference-semantic-conventions';
-import { SpanStatusCode, trace } from '@opentelemetry/api';
+import { INVALID_SPAN_CONTEXT, SpanStatusCode, trace, } from '@opentelemetry/api';
 export { SemanticConventions, SpanStatusCode };
+let globalTraceFilter;
+const scopedTraceFilter = new AsyncLocalStorage();
+const NOOP_SPAN = trace.wrapSpanContext(INVALID_SPAN_CONTEXT);
 /**
  * Register a process-wide filter that can suppress OTel span creation (e.g.
  * privateSourceContext for candidate screenshots).
  */
-export function setTraceFilter(_filter) {
-    throw new Error('Not implemented: setTraceFilter');
+export function setTraceFilter(filter) {
+    globalTraceFilter = filter;
+}
+/**
+ * Scope a trace filter to an async execution tree (e.g. per-agent or per-run
+ * `shouldTrace`) without affecting concurrent runs. Composes with any enclosing
+ * scoped filter so a suppressed parent never leaks child spans.
+ */
+export function withTraceFilter(filter, fn) {
+    if (!filter)
+        return fn();
+    const outer = scopedTraceFilter.getStore();
+    const composed = outer ? () => outer() && filter() : filter;
+    return scopedTraceFilter.run(composed, fn);
+}
+function shouldTraceNow() {
+    if (globalTraceFilter && !globalTraceFilter())
+        return false;
+    const scoped = scopedTraceFilter.getStore();
+    if (scoped && !scoped())
+        return false;
+    return true;
 }
 const tracer = () => trace.getTracer('solenoid');
 // Reasoning traces can run to thousands of tokens; enough to diagnose a turn
@@ -33,9 +57,19 @@ export function safeJson(value, indent) {
         return String(value);
     }
 }
-/** Serialize a transcript for tracing without provider-native payloads. */
+/** Serialize a transcript for tracing without provider-native payloads or raw image bytes. */
 export function safeMessagesJson(messages) {
-    return safeJson(messages.map(({ raw: _raw, ...message }) => message));
+    return safeJson(messages.map(({ raw: _raw, images, ...message }) => ({
+        ...message,
+        ...(images?.length
+            ? {
+                images: images.map((img) => ({
+                    mimeType: img.mimeType,
+                    base64Length: img.data.length,
+                })),
+            }
+            : {}),
+    })));
 }
 /**
  * Run `fn` inside an active span of the given OpenInference kind. The span is
@@ -43,9 +77,13 @@ export function safeMessagesJson(messages) {
  * rethrown.
  *
  * `attributes` is a function so that serializing a transcript is skipped
- * entirely while no tracer provider is registered, which is the default.
+ * entirely while no tracer provider is registered or while tracing is
+ * suppressed by a trace filter.
  */
 export function withSpanKind(kind, name, attributes, fn) {
+    if (!shouldTraceNow()) {
+        return fn(NOOP_SPAN);
+    }
     return tracer().startActiveSpan(name, { attributes: { [SemanticConventions.OPENINFERENCE_SPAN_KIND]: OpenInferenceSpanKind[kind] } }, async (span) => {
         if (span.isRecording())
             span.setAttributes(attributes());
@@ -72,6 +110,13 @@ function messageAttributes(prefix, m) {
         [`${prefix}.${SemanticConventions.MESSAGE_ROLE}`]: m.role,
         [`${prefix}.${SemanticConventions.MESSAGE_CONTENT}`]: m.content,
     };
+    if (m.images?.length) {
+        attrs[`${prefix}.message.image_count`] = m.images.length;
+        m.images.forEach((img, j) => {
+            attrs[`${prefix}.message.images.${j}.mime_type`] = img.mimeType;
+            attrs[`${prefix}.message.images.${j}.base64_length`] = img.data.length;
+        });
+    }
     // Without this, a turn that spends all its tokens on reasoning shows up as
     // empty output with a non-zero token count and no explanation.
     if (m.thinking) {

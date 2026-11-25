@@ -1,6 +1,6 @@
 import { type AgentTool } from '../core/index.js';
 import type { Background, Session } from './session.js';
-import type { ToolGroup } from './toolGroups.js';
+import { type ToolGroup } from './toolGroups.js';
 export type SubagentStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
 export interface Subagent {
     id: string;

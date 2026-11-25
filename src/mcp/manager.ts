@@ -57,147 +57,356 @@ export interface McpManagerOptions {
   logger?: AgentLogger;
 }
 
+const DEFAULT_IDLE_TTL_MS = 5 * 60_000;
+
+interface PoolEntry {
+  client: McpClientLike;
+  lastUsedAt: number;
+  idleTtlMs: number;
+}
+
 /**
  * Deduplicated MCP tool naming:
  * - If `toolName` already starts with `${serverName}_` or `${serverName}-`, returns `toolName` unchanged.
  * - Otherwise returns `${serverName}_${toolName}`.
  */
-export function mcpToolName(_serverName: string, _toolName: string): string {
-  throw new Error('Not implemented: mcpToolName');
+export function mcpToolName(serverName: string, toolName: string): string {
+  if (toolName.startsWith(`${serverName}_`) || toolName.startsWith(`${serverName}-`)) {
+    return toolName;
+  }
+  return `${serverName}_${toolName}`;
+}
+
+async function defaultCreateClient(
+  name: string,
+  config: LazyMcpServerConfig
+): Promise<McpClientLike> {
+  const client = new Client({
+    name: `solenoid-${name}`,
+    version: '2.0.0',
+  });
+
+  const transport =
+    config.type === 'http'
+      ? new StreamableHTTPClientTransport(new URL(config.url), {
+          requestInit: config.headers ? { headers: config.headers } : undefined,
+        })
+      : new StdioClientTransport({
+          command: config.command,
+          args: config.args,
+          env: config.env,
+        });
+
+  await client.connect(transport);
+
+  return {
+    listTools: () => client.listTools(),
+    callTool: async (params) => {
+      const result = await client.callTool(params);
+      if ('content' in result) {
+        return {
+          content: result.content,
+          ...(typeof result.isError === 'boolean' ? { isError: result.isError } : {}),
+        };
+      }
+      return { content: result.toolResult };
+    },
+    close: () => client.close(),
+  };
+}
+
+function formatToolOutput(content: unknown): string {
+  if (Array.isArray(content)) {
+    const text = content
+      .filter(
+        (c): c is { type: 'text'; text: string } =>
+          typeof c === 'object' &&
+          c !== null &&
+          (c as { type?: unknown }).type === 'text' &&
+          typeof (c as { text?: unknown }).text === 'string'
+      )
+      .map((c) => c.text)
+      .join('\n');
+    if (text) return text;
+  }
+  return typeof content === 'string' ? content : (JSON.stringify(content) ?? '');
 }
 
 export class McpManager {
-  private clients: Array<{ name: string; client: Client }> = [];
-  private tools: AgentTool[] = [];
+  private readonly defaultIdleTtlMs: number;
+  private readonly createClient: (
+    name: string,
+    config: LazyMcpServerConfig
+  ) => Promise<McpClientLike>;
+  private readonly now: () => number;
+  private readonly logger: AgentLogger;
 
-  constructor(_options: McpManagerOptions = {}) {}
+  private readonly configs = new Map<string, LazyMcpServerConfig>();
+  private readonly pool = new Map<string, PoolEntry>();
+  private readonly inflight = new Map<string, Promise<McpClientLike>>();
+  private tools: AgentTool[] = [];
+  private generation = 0;
+
+  constructor(options: McpManagerOptions = {}) {
+    this.defaultIdleTtlMs = options.idleTtlMs ?? DEFAULT_IDLE_TTL_MS;
+    this.createClient = options.createClient ?? defaultCreateClient;
+    this.now = options.now ?? Date.now;
+    this.logger = options.logger ?? serverLogger;
+  }
 
   /** Register server configs for lazy on-demand connection (zero boot I/O). */
-  configure(_servers: Record<string, LazyMcpServerConfig>): void {
-    throw new Error('Not implemented: McpManager.configure');
+  configure(servers: Record<string, LazyMcpServerConfig>): void {
+    for (const [name, config] of Object.entries(servers)) {
+      this.configs.set(name, config);
+    }
   }
 
   /** Create lazy AgentTools for a server whose specs are known upfront (connects on first call). */
-  registerLazyTools(_serverName: string, _specs: readonly McpToolSpec[]): AgentTool[] {
-    throw new Error('Not implemented: McpManager.registerLazyTools');
+  registerLazyTools(serverName: string, specs: readonly McpToolSpec[]): AgentTool[] {
+    const built = specs.map((spec) => this.buildPooledTool(serverName, spec));
+    this.recordTools(built);
+    return built;
   }
 
   /** Lazily connect to a configured server and discover its tools. */
-  discoverTools(_serverName: string): Promise<AgentTool[]> {
-    return Promise.reject(new Error('Not implemented: McpManager.discoverTools'));
+  async discoverTools(serverName: string): Promise<AgentTool[]> {
+    const built = await this.fetchServerTools(serverName);
+    this.recordTools(built);
+    this.logger.info(
+      { server: serverName, tools: built.length },
+      `MCP: Connected to ${serverName} with ${built.length} tools`
+    );
+    return built;
   }
 
   /** Whether a configured server currently has an active pooled connection. */
-  isConnected(_serverName: string): boolean {
-    throw new Error('Not implemented: McpManager.isConnected');
+  isConnected(serverName: string): boolean {
+    return this.pool.has(serverName);
   }
 
   /** Close any pooled server connections idle past their TTL. Returns disconnected server names. */
-  disconnectIdle(_now?: number): Promise<string[]> {
-    return Promise.reject(new Error('Not implemented: McpManager.disconnectIdle'));
+  async disconnectIdle(now?: number): Promise<string[]> {
+    const current = now ?? this.now();
+    const toClose: Array<{ name: string; client: McpClientLike }> = [];
+
+    for (const [name, entry] of this.pool.entries()) {
+      if (current - entry.lastUsedAt >= entry.idleTtlMs) {
+        this.pool.delete(name);
+        toClose.push({ name, client: entry.client });
+      }
+    }
+
+    await Promise.all(toClose.map(({ name, client }) => this.safeClose(name, client)));
+    return toClose.map(({ name }) => name);
   }
 
   /** Connect to every configured server, concurrently. Returns the names that failed. */
-  async initialize(servers: Record<string, McpServer>): Promise<string[]> {
+  async initialize(servers: Record<string, LazyMcpServerConfig>): Promise<string[]> {
+    this.configure(servers);
     const entries = Object.entries(servers);
-    const results = await Promise.allSettled(
-      entries.map(([name, config]) => this.connectServer(name, config))
-    );
+    const results = await Promise.allSettled(entries.map(([name]) => this.fetchServerTools(name)));
     const failures: string[] = [];
     results.forEach((result, i) => {
-      if (result.status === 'fulfilled') return;
       const name = entries[i]![0];
+      if (result.status === 'fulfilled') {
+        this.recordTools(result.value);
+        this.logger.info(
+          { server: name, tools: result.value.length },
+          `MCP: Connected to ${name} with ${result.value.length} tools`
+        );
+        return;
+      }
       failures.push(name);
-      serverLogger.warn({ error: String(result.reason) }, `MCP: Failed to connect to ${name}`);
+      this.logger.warn({ error: String(result.reason) }, `MCP: Failed to connect to ${name}`);
     });
     return failures;
   }
 
-  private async connectServer(name: string, config: McpServer): Promise<void> {
-    const client = new Client({
-      name: `solenoid-${name}`,
-      version: '2.0.0',
-    });
-
-    const transport =
-      config.type === 'http'
-        ? new StreamableHTTPClientTransport(new URL(config.url), {
-            requestInit: { headers: config.headers },
-          })
-        : new StdioClientTransport({ command: config.command, args: config.args, env: config.env });
-
-    await client.connect(transport);
-    this.clients.push({ name, client });
-
-    const { tools } = await client.listTools();
-    for (const tool of tools) {
-      this.tools.push(mcpTool(client, name, tool));
-    }
-
-    serverLogger.info({ server: name, tools: tools.length }, `MCP: Connected to ${name} with ${tools.length} tools`);
-  }
-
-  /** Every discovered tool, in server order. */
+  /** Every registered or discovered tool, in registration order. */
   getAgentTools(): AgentTool[] {
     return [...this.tools];
   }
 
   async close(): Promise<void> {
-    await Promise.all(
-      this.clients.map(async ({ name, client }) => {
-        try {
-          await client.close();
-        } catch (error) {
-          serverLogger.warn({ error }, `MCP: Error closing ${name}`);
-        }
+    this.generation++;
+    this.inflight.clear();
+    const entries = [...this.pool.entries()];
+    this.pool.clear();
+    this.tools = [];
+
+    await Promise.all(entries.map(([name, entry]) => this.safeClose(name, entry.client)));
+  }
+
+  private async fetchServerTools(serverName: string): Promise<AgentTool[]> {
+    const client = await this.getClient(serverName);
+    let listed: Awaited<ReturnType<McpClientLike['listTools']>>;
+    try {
+      listed = await client.listTools();
+    } catch (error) {
+      await this.evictClient(serverName, client);
+      throw error;
+    }
+    this.touch(serverName, client);
+
+    return listed.tools.map((tool) =>
+      this.buildPooledTool(serverName, {
+        name: tool.name,
+        description: tool.description,
+        inputSchema: tool.inputSchema,
+        readOnlyHint: tool.annotations?.readOnlyHint === true,
       })
     );
-    this.clients = [];
-    this.tools = [];
   }
-}
 
-type ListedTool = Awaited<ReturnType<Client['listTools']>>['tools'][number];
+  private async getClient(serverName: string): Promise<McpClientLike> {
+    const existing = this.pool.get(serverName);
+    if (existing) {
+      const current = this.now();
+      if (current - existing.lastUsedAt < existing.idleTtlMs) {
+        existing.lastUsedAt = current;
+        return existing.client;
+      }
+      this.pool.delete(serverName);
+      return this.connectSingleFlight(serverName, existing.client);
+    }
 
-/**
- * One remote tool as an AgentTool. Built by hand rather than through
- * defineTool: a remote server's description is that server's text, not ours,
- * and must never be registered as authored text the injection screen would
- * subtract. The argument schema is permissive because the server validates
- * its own arguments.
- */
-function mcpTool(client: Client, serverName: string, tool: ListedTool): AgentTool {
-  const fullName = `${serverName}_${tool.name}`;
-  return {
-    // A server only tells us whether a call changes anything through the
-    // readOnlyHint annotation. Without it, nothing here can work it out, so
-    // the tool is a write and asks before it runs.
-    kind: tool.annotations?.readOnlyHint === true ? 'read' : 'write',
-    schema: z.record(z.string(), z.unknown()),
-    definition: {
-      type: 'function',
-      function: {
-        name: fullName,
-        description: `[MCP:${serverName}] ${tool.description ?? ''}`,
-        parameters: { properties: {}, ...tool.inputSchema },
+    const pending = this.inflight.get(serverName);
+    if (pending) {
+      return pending;
+    }
+
+    return this.connectSingleFlight(serverName);
+  }
+
+  private connectSingleFlight(
+    serverName: string,
+    expiredClient?: McpClientLike
+  ): Promise<McpClientLike> {
+    const existingInflight = this.inflight.get(serverName);
+    if (existingInflight) {
+      if (expiredClient) {
+        void this.safeClose(serverName, expiredClient);
+      }
+      return existingInflight;
+    }
+
+    const config = this.configs.get(serverName);
+    if (!config) {
+      if (expiredClient) {
+        void this.safeClose(serverName, expiredClient);
+      }
+      return Promise.reject(new Error(`MCP server "${serverName}" is not configured`));
+    }
+
+    const gen = this.generation;
+    const idleTtlMs = config.idleTtlMs ?? this.defaultIdleTtlMs;
+    let settled = false;
+    let promise!: Promise<McpClientLike>;
+
+    promise = (async (): Promise<McpClientLike> => {
+      try {
+        if (expiredClient) {
+          await this.safeClose(serverName, expiredClient);
+        }
+        const client = await this.createClient(serverName, config);
+        if (gen !== this.generation) {
+          await this.safeClose(serverName, client);
+          throw new Error(`MCP manager closed while connecting to "${serverName}"`);
+        }
+        this.pool.set(serverName, {
+          client,
+          lastUsedAt: this.now(),
+          idleTtlMs,
+        });
+        return client;
+      } finally {
+        settled = true;
+        if (this.inflight.get(serverName) === promise) {
+          this.inflight.delete(serverName);
+        }
+      }
+    })();
+
+    if (!settled) {
+      this.inflight.set(serverName, promise);
+    }
+    return promise;
+  }
+
+  private touch(serverName: string, client: McpClientLike): void {
+    const entry = this.pool.get(serverName);
+    if (entry?.client === client) {
+      entry.lastUsedAt = this.now();
+    }
+  }
+
+  private async evictClient(serverName: string, client: McpClientLike): Promise<void> {
+    const entry = this.pool.get(serverName);
+    if (entry?.client !== client) return;
+    this.pool.delete(serverName);
+    await this.safeClose(serverName, client);
+  }
+
+  private async safeClose(serverName: string, client: McpClientLike): Promise<void> {
+    try {
+      await client.close();
+    } catch (error) {
+      this.logger.warn({ error }, `MCP: Error closing ${serverName}`);
+    }
+  }
+
+  private recordTools(newTools: readonly AgentTool[]): void {
+    for (const tool of newTools) {
+      const name = tool.definition.function.name;
+      const idx = this.tools.findIndex((existing) => existing.definition.function.name === name);
+      if (idx >= 0) {
+        this.tools[idx] = tool;
+      } else {
+        this.tools.push(tool);
+      }
+    }
+  }
+
+  /**
+   * One remote tool as an AgentTool. Built by hand rather than through
+   * defineTool: a remote server's description is that server's text, not ours,
+   * and must never be registered as authored text the injection screen would
+   * subtract. The argument schema is permissive because the server validates
+   * its own arguments.
+   */
+  private buildPooledTool(serverName: string, spec: McpToolSpec): AgentTool {
+    const fullName = mcpToolName(serverName, spec.name);
+    return {
+      // A server only tells us whether a call changes anything through the
+      // readOnlyHint annotation. Without it, nothing here can work it out, so
+      // the tool is a write and asks before it runs.
+      kind: spec.readOnlyHint === true ? 'read' : 'write',
+      schema: z.record(z.string(), z.unknown()),
+      definition: {
+        type: 'function',
+        function: {
+          name: fullName,
+          description: `[MCP:${serverName}] ${spec.description ?? ''}`,
+          parameters: { properties: {}, ...spec.inputSchema },
+        },
       },
-    },
-    execute: async (args) => {
-      const result = await client.callTool({
-        name: tool.name,
-        arguments: args as Record<string, unknown>,
-      });
-      const content = result.content as Array<{ type: string; text?: string }>;
-      const output =
-        content
-          .filter(
-            (c): c is { type: 'text'; text: string } =>
-              c.type === 'text' && typeof c.text === 'string'
-          )
-          .map((c) => c.text)
-          .join('\n') || JSON.stringify(result.content);
-      if (result.isError === true) throw new Error(output);
-      return output;
-    },
-  };
+      execute: async (args) => {
+        const client = await this.getClient(serverName);
+        let result: { content: unknown; isError?: boolean };
+        try {
+          result = await client.callTool({
+            name: spec.name,
+            arguments: (args ?? {}) as Record<string, unknown>,
+          });
+        } catch (error) {
+          await this.evictClient(serverName, client);
+          throw error;
+        }
+        this.touch(serverName, client);
+        const output = formatToolOutput(result.content);
+        if (result.isError === true) throw new Error(output);
+        return output;
+      },
+    };
+  }
 }

@@ -185,6 +185,7 @@ export declare class CompositeCheckpointStore implements CheckpointStore {
     loadLatest(): Promise<LoadedSession | undefined>;
     list(limit?: number): Promise<SessionSummary[]>;
     renameDevice(deviceId: string, newName: string, oldName?: string): Promise<number>;
+    reconcileOrphaned(): Promise<ReconciledSession[]>;
     delete(sessionId: string): Promise<void>;
     close(): Promise<void>;
 }

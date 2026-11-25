@@ -11,11 +11,18 @@
  *
  * Ported from Solenoid-Assistant src/core/tracing/.
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   OpenInferenceSpanKind,
   SemanticConventions,
 } from '@arizeai/openinference-semantic-conventions';
-import { type Attributes, type Span, SpanStatusCode, trace } from '@opentelemetry/api';
+import {
+  type Attributes,
+  INVALID_SPAN_CONTEXT,
+  type Span,
+  SpanStatusCode,
+  trace,
+} from '@opentelemetry/api';
 import type { ChatMessage, ChatOptions } from './providers.js';
 
 export type SpanKind = keyof typeof OpenInferenceSpanKind;
@@ -23,12 +30,35 @@ export type TraceFilter = () => boolean;
 export type { Attributes, Span };
 export { SemanticConventions, SpanStatusCode };
 
+let globalTraceFilter: TraceFilter | undefined;
+const scopedTraceFilter = new AsyncLocalStorage<TraceFilter | undefined>();
+const NOOP_SPAN: Span = trace.wrapSpanContext(INVALID_SPAN_CONTEXT);
+
 /**
  * Register a process-wide filter that can suppress OTel span creation (e.g.
  * privateSourceContext for candidate screenshots).
  */
-export function setTraceFilter(_filter: TraceFilter | undefined): void {
-  throw new Error('Not implemented: setTraceFilter');
+export function setTraceFilter(filter: TraceFilter | undefined): void {
+  globalTraceFilter = filter;
+}
+
+/**
+ * Scope a trace filter to an async execution tree (e.g. per-agent or per-run
+ * `shouldTrace`) without affecting concurrent runs. Composes with any enclosing
+ * scoped filter so a suppressed parent never leaks child spans.
+ */
+export function withTraceFilter<T>(filter: TraceFilter | undefined, fn: () => T): T {
+  if (!filter) return fn();
+  const outer = scopedTraceFilter.getStore();
+  const composed: TraceFilter = outer ? () => outer() && filter() : filter;
+  return scopedTraceFilter.run(composed, fn);
+}
+
+function shouldTraceNow(): boolean {
+  if (globalTraceFilter && !globalTraceFilter()) return false;
+  const scoped = scopedTraceFilter.getStore();
+  if (scoped && !scoped()) return false;
+  return true;
 }
 
 const tracer = () => trace.getTracer('solenoid');
@@ -45,9 +75,21 @@ export function safeJson(value: unknown, indent?: number): string {
   }
 }
 
-/** Serialize a transcript for tracing without provider-native payloads. */
+/** Serialize a transcript for tracing without provider-native payloads or raw image bytes. */
 export function safeMessagesJson(messages: ChatMessage[]): string {
-  return safeJson(messages.map(({ raw: _raw, ...message }) => message));
+  return safeJson(
+    messages.map(({ raw: _raw, images, ...message }) => ({
+      ...message,
+      ...(images?.length
+        ? {
+            images: images.map((img) => ({
+              mimeType: img.mimeType,
+              base64Length: img.data.length,
+            })),
+          }
+        : {}),
+    }))
+  );
 }
 
 /**
@@ -56,7 +98,8 @@ export function safeMessagesJson(messages: ChatMessage[]): string {
  * rethrown.
  *
  * `attributes` is a function so that serializing a transcript is skipped
- * entirely while no tracer provider is registered, which is the default.
+ * entirely while no tracer provider is registered or while tracing is
+ * suppressed by a trace filter.
  */
 export function withSpanKind<T>(
   kind: SpanKind,
@@ -64,6 +107,9 @@ export function withSpanKind<T>(
   attributes: () => Attributes,
   fn: (span: Span) => Promise<T>
 ): Promise<T> {
+  if (!shouldTraceNow()) {
+    return fn(NOOP_SPAN);
+  }
   return tracer().startActiveSpan(
     name,
     { attributes: { [SemanticConventions.OPENINFERENCE_SPAN_KIND]: OpenInferenceSpanKind[kind] } },
@@ -92,6 +138,13 @@ function messageAttributes(prefix: string, m: ChatMessage): Attributes {
     [`${prefix}.${SemanticConventions.MESSAGE_ROLE}`]: m.role,
     [`${prefix}.${SemanticConventions.MESSAGE_CONTENT}`]: m.content,
   };
+  if (m.images?.length) {
+    attrs[`${prefix}.message.image_count`] = m.images.length;
+    m.images.forEach((img, j) => {
+      attrs[`${prefix}.message.images.${j}.mime_type`] = img.mimeType;
+      attrs[`${prefix}.message.images.${j}.base64_length`] = img.data.length;
+    });
+  }
   // Without this, a turn that spends all its tokens on reasoning shows up as
   // empty output with a non-zero token count and no explanation.
   if (m.thinking) {

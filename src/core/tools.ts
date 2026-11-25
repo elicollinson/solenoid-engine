@@ -60,6 +60,22 @@ export function reachesWorld(kind: AgentToolKind): kind is ToolKind {
   return kind !== 'internal' && kind !== 'display';
 }
 
+export interface ApprovalCheckpointSnapshot {
+  messages: readonly ChatMessage[];
+  completedResults: ReadonlyArray<{
+    toolCallId: string;
+    toolName: string;
+    output: string;
+    ok: boolean;
+    error?: string;
+    quarantined?: boolean;
+    declined?: boolean;
+    malformed?: boolean;
+    durationMs: number;
+  }>;
+  committed: boolean;
+}
+
 /**
  * solenoid-security's tool request, plus the run's signal. `args` are
  * validated: a call that fails its schema is refused before anybody is asked.
@@ -69,6 +85,8 @@ export interface ApprovalRequest extends ToolRequest {
   toolCallId: string;
   /** The run's signal. An approval outlives no run. */
   signal: AbortSignal;
+  /** Optional Phase 2 in-flight step snapshot populated by Agent before invoking approve. */
+  checkpointSnapshot?: ApprovalCheckpointSnapshot;
 }
 
 /** Allowed, or refused with the sentence the model is given. */

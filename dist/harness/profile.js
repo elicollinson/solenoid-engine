@@ -30,25 +30,34 @@ export function defineProfile(profile) {
     return profile;
 }
 /**
- * What the agent holds from the start: the base tools less the excluded ones,
- * the profile's own, and the opener of its groups; with `readOnly`, no write
- * among them or in its groups. A name clash anywhere, group tools included,
- * is refused by Agent.addTool when the session opens.
+ * Resolve a profile's tools into its held tools, filtered tool groups, and full
+ * starting tool list (held + optional `open_tool_group` opener). With `readOnly`,
+ * write tools are stripped from held tools and groups, and empty groups are dropped.
  */
-export function profileTools(base, profile) {
+export function resolveProfileTools(base, profile) {
     const excluded = new Set(profile.exclude);
     const kept = base.filter((tool) => !excluded.delete(toolName(tool)));
     if (excluded.size) {
         throw new Error(`Cannot exclude ${[...excluded].join(', ')}: the base tools are ${base.map(toolName).join(', ')}`);
     }
     const allowed = (tools) => profile.readOnly ? tools.filter((tool) => tool.kind !== 'write') : [...tools];
+    const held = [...allowed(kept), ...allowed(profile.tools ?? [])];
     // Filtered before the opener is built, so its description and briefings
     // never name a write tool.
     const groups = (profile.toolGroups ?? [])
         .map((group) => ({ ...group, tools: allowed(group.tools) }))
         .filter((group) => group.tools.length);
     const opener = toolGroupOpener(groups);
-    return [...allowed(kept), ...allowed(profile.tools ?? []), ...(opener ? [opener] : [])];
+    return { held, groups, all: [...held, ...(opener ? [opener] : [])] };
+}
+/**
+ * What the agent holds from the start: the base tools less the excluded ones,
+ * the profile's own, and the opener of its groups; with `readOnly`, no write
+ * among them or in its groups. A name clash anywhere, group tools included,
+ * is refused by Agent.addTool when the session opens.
+ */
+export function profileTools(base, profile) {
+    return resolveProfileTools(base, profile).all;
 }
 /**
  * The agent's own rules: a read-only agent's are a hard deny on every write,

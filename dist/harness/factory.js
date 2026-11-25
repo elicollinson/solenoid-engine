@@ -14,14 +14,15 @@ import { McpManager } from '../mcp/index.js';
 import { builtinTools } from '../tools/index.js';
 import { agentLogger } from '../utils/logger.js';
 import { applyEvent } from './ag-ui/reducer.js';
-import { createCheckpointStore } from './checkpoints.js';
+import { createCheckpointStore, } from './checkpoints.js';
 import { resolvePermission, withPermissions } from './permissions.js';
-import { profilePermissions, profileTools } from './profile.js';
+import { profilePermissions, resolveProfileTools } from './profile.js';
 import { DEFAULT_SYSTEM_PROMPT, SUBAGENT_GUIDE, SUBAGENT_ROLE, SUMMARIZER_PROMPT, withToday, } from './prompt.js';
 import { Session, declineUnattended, encodeTurn } from './session.js';
 import { SubagentManager } from './subagents.js';
-/** LM Studio accepts any key when authentication is off; the SDK requires one. */
+/** Local OpenAI-compatible servers accept any placeholder key when auth is off; the SDK requires one. */
 const LMSTUDIO_PLACEHOLDER_KEY = 'lm-studio';
+const OMLX_PLACEHOLDER_KEY = 'omlx';
 /**
  * The longest timer a runtime allows: in effect none. Given to the SDK and to
  * the judge, whose own defaults are wall-clock deadlines (10 min, 120 s).
@@ -32,7 +33,18 @@ function providerKey(provider, settings) {
     const key = getProviderApiKey(provider, settings);
     if (key)
         return key;
-    return provider === 'lmstudio' ? LMSTUDIO_PLACEHOLDER_KEY : undefined;
+    if (provider === 'lmstudio')
+        return LMSTUDIO_PLACEHOLDER_KEY;
+    if (provider === 'omlx')
+        return OMLX_PLACEHOLDER_KEY;
+    return undefined;
+}
+function composeTraceFilter(a, b) {
+    if (!a)
+        return b;
+    if (!b)
+        return a;
+    return () => a() && b();
 }
 /**
  * Every request to `provider`, the agent's and the judge's alike, fails only
@@ -108,28 +120,44 @@ function createScreener(settings) {
     return createSecurity({ provider: judge, authoredText }).screen;
 }
 export async function createHarness(settings, options = {}) {
-    const { routes, skipped } = createRoutes(settings);
-    const screen = createScreener(settings);
-    const mcp = new McpManager();
-    const mcpFailures = await mcp.initialize(settings.mcp_servers);
-    const tools = [
-        ...builtinTools({ searchApiKey: getSearchApiKey(settings) }),
-        ...mcp.getAgentTools(),
-    ];
+    const logger = options.logger ?? agentLogger;
+    const { routes, skipped } = options.routes
+        ? { routes: options.routes, skipped: [] }
+        : createRoutes(settings);
+    const screen = options.screener === null ? undefined : (options.screener ?? createScreener(settings));
+    const mcp = options.mcpManager ?? new McpManager({ logger });
+    const mcpFailures = Object.keys(settings.mcp_servers).length > 0 ? await mcp.initialize(settings.mcp_servers) : [];
+    const baseTools = options.baseTools ?? builtinTools({ searchApiKey: getSearchApiKey(settings) });
+    const tools = [...baseTools, ...mcp.getAgentTools()];
     const checkpoints = options.checkpointStore === null
         ? undefined
         : (options.checkpointStore ?? createCheckpointStore(settings));
     const systemPrompt = settings.agent.system_prompt ?? DEFAULT_SYSTEM_PROMPT;
-    const makeAgent = (name, agentTools, prompt) => new Agent({
-        name,
-        routes,
-        systemPrompt: withToday(prompt),
-        tools: agentTools,
-        think: settings.agent.think,
-        maxTurns: settings.agent.max_turns,
-        screen,
-        logger: agentLogger,
-    });
+    const makeAgent = (name, agentTools, prompt, profile = {}) => {
+        const shouldTrace = composeTraceFilter(options.shouldTrace, profile.shouldTrace);
+        // Keep messages[0] byte-immutable across turns when profile provides ephemeral turnContext.
+        const finalPrompt = profile.turnContext ? prompt : withToday(prompt);
+        return new Agent({
+            name,
+            routes: profile.routes ?? routes,
+            systemPrompt: finalPrompt,
+            tools: agentTools,
+            reviewers: profile.reviewers,
+            think: profile.think ?? settings.agent.think,
+            maxTurns: profile.maxTurns ?? settings.agent.max_turns,
+            screen: profile.screening === false ? undefined : screen,
+            ...(profile.onToolOutputInjection !== undefined
+                ? { onToolOutputInjection: profile.onToolOutputInjection }
+                : {}),
+            ...(profile.abortOnWriteQuarantine !== undefined
+                ? { abortOnWriteQuarantine: profile.abortOnWriteQuarantine }
+                : {}),
+            ...(shouldTrace ? { shouldTrace } : {}),
+            ...(profile.turnContext ? { turnContext: profile.turnContext } : {}),
+            ...(profile.onToolSettled ? { onToolSettled: profile.onToolSettled } : {}),
+            logger,
+        });
+    };
     // One summarizer for every session's subagents: no tools, and the
     // transcript it reads is this process's own agents' work.
     const summarizer = makeAgent('solenoid/summarizer', [], SUMMARIZER_PROMPT);
@@ -158,39 +186,61 @@ export async function createHarness(settings, options = {}) {
         const agentRules = profilePermissions(profile);
         return (ask) => withPermissions((tool) => resolvePermission(settings.approvals.rules, agentRules, tool), ask);
     };
-    /** What a profile comes to on this harness: its agent's name, tools and prompt. */
-    const resolve = (profile) => ({
-        name: profile.name ?? 'solenoid',
-        agentTools: profileTools(tools, profile),
-        prompt: profile.systemPrompt ?? systemPrompt,
-    });
+    const readOnlyPolicy = (ask) => withPermissions((tool) => resolvePermission(settings.approvals.rules, { '*': 'deny' }, tool), ask);
+    /** What a profile comes to on this harness: its agent's name, tools, groups and prompt. */
+    const resolve = (profile) => {
+        const { held, groups, all } = resolveProfileTools(tools, profile);
+        return {
+            name: profile.name ?? 'solenoid',
+            heldTools: held,
+            toolGroups: groups,
+            agentTools: all,
+            prompt: profile.systemPrompt ?? systemPrompt,
+        };
+    };
     const openSession = (profile = {}, restored) => {
         const threadId = restored?.threadId ?? crypto.randomUUID();
-        const { name, agentTools, prompt } = resolve(profile);
+        const { name, heldTools, toolGroups, agentTools, prompt } = resolve(profile);
         const policy = policyFor(profile);
         const manager = profile.canSpawn
             ? new SubagentManager({
-                tools: agentTools,
-                // A child follows the same rules; nobody can answer its asks, so they are declined.
-                createSession: (childName, childTools) => {
-                    const childId = crypto.randomUUID();
-                    return new Session(makeAgent(`${name}/${childName}`, childTools, `${prompt}\n\n${SUBAGENT_ROLE}`), {
-                        threadId: childId,
-                        approve: declineUnattended,
-                        policy,
-                        checkpoint: checkpointerFor(childId, threadId),
+                tools: heldTools,
+                toolGroups,
+                readOnly: profile.readOnly,
+                createSession: (childName, childTools, childOptions) => {
+                    const childThreadId = crypto.randomUUID();
+                    const childPolicy = childOptions?.readOnly ? readOnlyPolicy : policy;
+                    const childApprove = profile.subagentApproval === 'defer' && profile.onSubagentDefer
+                        ? (req) => profile.onSubagentDefer({
+                            ...req,
+                            subagentId: childOptions?.subagentId ?? childThreadId,
+                            subagentName: childName,
+                        })
+                        : typeof profile.subagentApproval === 'function'
+                            ? profile.subagentApproval
+                            : declineUnattended;
+                    return new Session(makeAgent(`${name}/${childName}`, childTools, `${prompt}\n\n${SUBAGENT_ROLE}`, {
+                        ...profile,
+                        reviewers: undefined,
+                    }), {
+                        threadId: childThreadId,
+                        approve: childApprove,
+                        policy: childPolicy,
+                        checkpoint: checkpointerFor(childThreadId, threadId),
                     });
                 },
                 summarize,
             })
             : undefined;
         const agent = manager
-            ? makeAgent(name, [...agentTools, ...manager.tools()], `${prompt}\n\n${SUBAGENT_GUIDE}`)
-            : makeAgent(name, agentTools, prompt);
+            ? makeAgent(name, [...agentTools, ...manager.tools()], `${prompt}\n\n${SUBAGENT_GUIDE}`, profile)
+            : makeAgent(name, agentTools, prompt, profile);
         const session = new Session(agent, {
             threadId,
             initialTranscript: restored?.transcript,
             initialThread: restored?.thread,
+            initialPending: restored?.pending,
+            initialCommitted: restored?.committed,
             checkpoint: checkpointerFor(threadId),
             approve: profile.approve,
             policy,
@@ -217,6 +267,8 @@ export async function createHarness(settings, options = {}) {
             threadId: loaded.session.id,
             transcript: loaded.checkpoint.transcript,
             thread: loaded.checkpoint.thread,
+            pending: loaded.checkpoint.pending,
+            committed: loaded.checkpoint.committed,
         });
         return {
             session,
@@ -251,7 +303,7 @@ export async function createHarness(settings, options = {}) {
     const runStructured = (prompt, schema, options = {}) => {
         const { profile = {}, signal, onEvent } = options;
         const { name, agentTools, prompt: system } = resolve(profile);
-        const agent = makeAgent(name, agentTools, system);
+        const agent = makeAgent(name, agentTools, system, profile);
         // A turn with no session behind it: the thread is kept only for the
         // encoder's own snapshots.
         let thread = [];
@@ -273,10 +325,10 @@ export async function createHarness(settings, options = {}) {
         });
     };
     const routeRefs = routes.map((r) => ({ provider: r.client.providerName, model: r.model }));
-    agentLogger.info({
+    logger.info({
         ...(options.settingsPath ? { settingsPath: options.settingsPath } : {}),
         routes: routeRefs,
-        screening: settings.screening.enabled,
+        screening: Boolean(screen),
         device: settings.device,
         checkpoints: Boolean(checkpoints),
         baseTools: tools.map((t) => t.definition.function.name),

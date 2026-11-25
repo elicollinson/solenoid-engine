@@ -15,5 +15,5 @@ export * from './stall.js';
 export { extractJson } from './structured.js';
 export * from './text.js';
 export * from './tools.js';
-export { SemanticConventions, SpanStatusCode, safeJson, safeMessagesJson, setTraceFilter, withSpanKind, type Attributes, type Span, type SpanKind, type TraceFilter, } from './tracing.js';
+export { SemanticConventions, SpanStatusCode, safeJson, safeMessagesJson, setTraceFilter, withSpanKind, withTraceFilter, type Attributes, type Span, type SpanKind, type TraceFilter, } from './tracing.js';
 //# sourceMappingURL=index.d.ts.map

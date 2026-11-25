@@ -1,6 +1,6 @@
 import { AgentAbortedError, } from '../core/index.js';
 import { TurnEncoder } from './ag-ui/encoder.js';
-import { applyEvent } from './ag-ui/reducer.js';
+import { SOLENOID_METADATA_KEY, applyEvent } from './ag-ui/reducer.js';
 import { declinedMessage, describeRunError } from './messages.js';
 /** The interrupt reason for a write waiting on a person. */
 export const APPROVAL_REASON = 'tool_approval';
@@ -55,6 +55,9 @@ export class Session {
     transcript = [];
     thread = [];
     pending = new Map();
+    activeInterrupts = new Map();
+    restoredPending;
+    restoredCommitted = false;
     closed = false;
     /**
      * Settles once the turn running now has ended and any news turn after it
@@ -71,6 +74,12 @@ export class Session {
         }
         if (options.initialThread) {
             this.thread = [...options.initialThread];
+        }
+        if (options.initialPending) {
+            this.restoredPending = options.initialPending;
+        }
+        if (options.initialCommitted !== undefined) {
+            this.restoredCommitted = options.initialCommitted;
         }
         options.background?.onNews(() => this.notify());
     }
@@ -162,7 +171,7 @@ export class Session {
         // The agent copies its input, so the sent message is found by its text.
         const kept = (messages) => {
             const at = messages.findLastIndex((m) => m.role === 'user' && m.content === sent.content);
-            return messages.map((m, i) => (i === at ? { ...m, content: text } : m));
+            return messages.map((m, i) => (i === at ? { ...m, content: text } : { ...m }));
         };
         const sink = {
             emit: (event) => {
@@ -176,6 +185,8 @@ export class Session {
         // never opened (the client's handler threw on an opening event) saves nothing.
         let opened = false;
         let turnStart;
+        let turnCommitted = false;
+        let lastCommittedTranscript;
         let ended = 'idle';
         try {
             return await encodeTurn(this.threadId, sink, { text, role }, async (encoder) => {
@@ -183,24 +194,46 @@ export class Session {
                 turnStart = await this.saveCheckpoint({
                     status: 'running',
                     kind: 'turn_start',
+                    committed: false,
                     transcript: [...this.transcript, user],
                     thread: this.thread,
                 });
-                const ask = this.options.approve ?? ((request) => this.interrupt(request, encoder));
+                const turnStartSeq = turnStart?.turnStartSeq;
+                const onStepCheckpoint = async (event) => {
+                    turnCommitted = turnCommitted || event.committed;
+                    const snapshot = kept(event.messages);
+                    if (turnCommitted)
+                        lastCommittedTranscript = snapshot;
+                    if (event.kind === 'step_assistant' && !event.messages.at(-1)?.toolCalls?.length) {
+                        return;
+                    }
+                    await this.saveCheckpoint({
+                        status: 'running',
+                        kind: event.kind,
+                        committed: turnCommitted,
+                        turnStartSeq,
+                        transcript: snapshot,
+                        thread: this.thread,
+                    });
+                };
+                const ask = this.options.approve ??
+                    ((request) => this.interrupt(request, encoder, turnStartSeq, kept));
                 try {
                     const result = await this.agent.runMessages([...this.transcript, sent], {
                         signal,
                         onEvent: (event) => encoder.handle(event),
                         approve: this.options.policy?.(ask) ?? ask,
+                        turnContext: this.options.turnContext,
+                        onToolSettled: this.options.onToolSettled,
+                        onStepCheckpoint,
                     });
                     this.transcript = kept(result.messages);
                     return result.output;
                 }
                 catch (error) {
-                    // The turn's work is lost, but what was asked is kept so a follow-up
-                    // ("try again", "continue") still has its context. It is not marked
-                    // screened, so the next turn screens it again.
-                    this.transcript = [...this.transcript, user];
+                    // The turn's work is lost unless writes already committed, but what was asked
+                    // is kept so a follow-up ("try again", "continue") still has its context.
+                    this.transcript = lastCommittedTranscript ?? [...this.transcript, user];
                     throw error;
                 }
             });
@@ -215,6 +248,7 @@ export class Session {
                 await this.saveCheckpoint({
                     status: ended,
                     kind: 'turn_end',
+                    committed: turnCommitted,
                     turnStartSeq: turnStart?.turnStartSeq,
                     transcript: this.transcript,
                     thread: this.thread,
@@ -232,24 +266,246 @@ export class Session {
             return undefined;
         }
     }
-    /** Pending interrupts restored from a durable Phase 2 `interrupt` checkpoint. */
+    /** Pending interrupts: both live active interrupts and any restored from a durable checkpoint. */
     get pendingInterrupts() {
-        return this.options.initialPending?.interrupts ?? [];
+        const live = [...this.activeInterrupts.values()];
+        const restored = this.restoredPending?.interrupts ?? [];
+        if (!live.length)
+            return restored;
+        if (!restored.length)
+            return live;
+        const seen = new Set(live.map((item) => item.interruptId));
+        return [...live, ...restored.filter((item) => !seen.has(item.interruptId))];
     }
     /**
      * Append an externally-produced turn (e.g. Gemini Live voice or deferred subagent
      * write settlement) serialized behind the session's turn queue and persisted via
      * checkpoint with `metadata.solenoid.source`.
      */
-    appendExternalTurn(_input) {
-        return Promise.reject(new Error('Not implemented: Session.appendExternalTurn'));
+    async appendExternalTurn(input) {
+        while (this.running)
+            await this.running;
+        const work = this.commitExternalTurn(input);
+        this.running = work.then(noop, noop).then(() => {
+            this.running = undefined;
+            this.notify();
+        });
+        return work;
+    }
+    async commitExternalTurn(input) {
+        const solenoid = {
+            source: input.source,
+            ...(input.model ? { model: input.model } : {}),
+            ...(input.timestamp ? { timestamp: input.timestamp } : {}),
+        };
+        const metadata = { [SOLENOID_METADATA_KEY]: solenoid };
+        const toolScreened = input.screened ?? false;
+        if (input.userText) {
+            const userChat = {
+                role: 'user',
+                content: input.userText,
+                origin: 'operator',
+                ...(input.screened !== undefined ? { screened: input.screened } : {}),
+                metadata,
+            };
+            const userThread = {
+                id: crypto.randomUUID(),
+                role: 'user',
+                content: input.userText,
+                metadata,
+            };
+            this.transcript.push(userChat);
+            this.thread.push(userThread);
+        }
+        if (input.toolCalls?.length) {
+            const normalized = input.toolCalls.map((tc) => ({
+                id: tc.id ?? crypto.randomUUID(),
+                tc,
+            }));
+            const callerChat = {
+                role: 'assistant',
+                content: '',
+                toolCalls: normalized.map(({ id, tc }) => ({
+                    id,
+                    name: tc.name,
+                    arguments: tc.args,
+                })),
+                ...(input.screened !== undefined ? { screened: input.screened } : {}),
+                metadata,
+            };
+            const callerThread = {
+                id: crypto.randomUUID(),
+                role: 'assistant',
+                content: '',
+                toolCalls: normalized.map(({ id, tc }) => ({
+                    id,
+                    type: 'function',
+                    function: {
+                        name: tc.name,
+                        arguments: JSON.stringify(tc.args ?? {}),
+                    },
+                })),
+                metadata,
+            };
+            this.transcript.push(callerChat);
+            this.thread.push(callerThread);
+            for (const { id, tc } of normalized) {
+                const toolChat = {
+                    role: 'tool',
+                    toolCallId: id,
+                    toolName: tc.name,
+                    content: tc.output,
+                    screened: toolScreened,
+                    metadata,
+                };
+                const toolThread = {
+                    id: `${id}:result`,
+                    role: 'tool',
+                    toolCallId: id,
+                    content: tc.output,
+                    ...(tc.ok === false ? { error: tc.output } : {}),
+                    metadata: {
+                        [SOLENOID_METADATA_KEY]: {
+                            ...solenoid,
+                            ...(tc.durationMs !== undefined ? { durationMs: tc.durationMs } : {}),
+                        },
+                    },
+                };
+                this.transcript.push(toolChat);
+                this.thread.push(toolThread);
+            }
+        }
+        if (input.assistantText) {
+            const assistantChat = {
+                role: 'assistant',
+                content: input.assistantText,
+                ...(input.screened !== undefined ? { screened: input.screened } : {}),
+                metadata,
+            };
+            const assistantThread = {
+                id: crypto.randomUUID(),
+                role: 'assistant',
+                content: input.assistantText,
+                metadata,
+            };
+            this.transcript.push(assistantChat);
+            this.thread.push(assistantThread);
+        }
+        const committed = Boolean(input.toolCalls?.some((tc) => tc.kind === 'write'));
+        await this.saveCheckpoint({
+            status: 'idle',
+            kind: 'turn_end',
+            committed,
+            transcript: this.transcript,
+            thread: this.thread,
+        });
     }
     /**
      * Continue a session that was resumed from a durable Phase 2 `interrupt` checkpoint
      * after a process restart (no in-memory waiter exists).
      */
-    continueFromInterrupt(_entries, _options) {
-        return Promise.reject(new Error('Not implemented: Session.continueFromInterrupt'));
+    async continueFromInterrupt(entries, options) {
+        while (this.running)
+            await this.running;
+        const turn = this.runContinuedInterrupt(entries, options);
+        this.running = turn.then(noop, noop).then(() => {
+            this.running = undefined;
+            this.notify();
+        });
+        return turn;
+    }
+    async runContinuedInterrupt(entries, { onEvent, signal }) {
+        const restored = this.restoredPending;
+        if (!restored?.interrupts.length) {
+            throw new Error('No restored pending interrupt to continue');
+        }
+        const entry = entries[0];
+        if (!entry) {
+            throw new Error('At least one resume entry is required to continue from interrupt');
+        }
+        const pendingInterrupt = restored.interrupts.find((item) => item.interruptId === entry.interruptId);
+        if (!pendingInterrupt) {
+            throw new Error(`No restored interrupt waiting with id ${entry.interruptId}`);
+        }
+        const verdict = verdictFor(entry, pendingInterrupt.tool);
+        const turnStartSeq = restored.turnStartSeq;
+        let turnCommitted = Boolean(restored.committed || this.restoredCommitted);
+        let lastCommittedTranscript;
+        this.restoredPending = undefined;
+        this.restoredCommitted = false;
+        const sink = {
+            emit: (event) => {
+                this.thread = applyEvent(this.thread, event);
+                onEvent(event);
+            },
+            thread: () => this.thread,
+        };
+        const encoder = new TurnEncoder(this.threadId, sink);
+        let opened = false;
+        let ended = 'idle';
+        try {
+            encoder.startRun();
+            opened = true;
+            const onStepCheckpoint = async (event) => {
+                turnCommitted = turnCommitted || event.committed;
+                const snapshot = event.messages.map((m) => ({ ...m }));
+                if (turnCommitted)
+                    lastCommittedTranscript = snapshot;
+                if (event.kind === 'step_assistant' && !event.messages.at(-1)?.toolCalls?.length) {
+                    return;
+                }
+                await this.saveCheckpoint({
+                    status: 'running',
+                    kind: event.kind,
+                    committed: turnCommitted,
+                    turnStartSeq,
+                    transcript: snapshot,
+                    thread: this.thread,
+                });
+            };
+            const ask = this.options.approve ?? ((request) => this.interrupt(request, encoder, turnStartSeq));
+            const result = await this.agent.runMessages(this.transcript, {
+                signal,
+                onEvent: (event) => encoder.handle(event),
+                approve: this.options.policy?.(ask) ?? ask,
+                turnContext: this.options.turnContext,
+                onToolSettled: this.options.onToolSettled,
+                onStepCheckpoint,
+                resumeStep: {
+                    toolCallId: pendingInterrupt.toolCallId,
+                    verdict,
+                    completedResults: restored.completedResults,
+                    committed: turnCommitted,
+                },
+            });
+            this.transcript = result.messages;
+            encoder.complete();
+            return result.output;
+        }
+        catch (error) {
+            if (lastCommittedTranscript)
+                this.transcript = lastCommittedTranscript;
+            if (error instanceof AgentAbortedError) {
+                encoder.cancel();
+            }
+            else {
+                ended = 'failed';
+                encoder.fail(describeRunError(error), error.code);
+            }
+            throw error;
+        }
+        finally {
+            if (opened) {
+                await this.saveCheckpoint({
+                    status: ended,
+                    kind: 'turn_end',
+                    committed: turnCommitted,
+                    turnStartSeq,
+                    transcript: this.transcript,
+                    thread: this.thread,
+                });
+            }
+        }
     }
     /** Answer interrupts the last run ended on. Each opens the run that continues it. */
     resume(entries) {
@@ -263,13 +519,17 @@ export class Session {
     clear() {
         this.transcript = [];
         this.thread = [];
+        this.restoredPending = undefined;
+        this.restoredCommitted = false;
+        this.activeInterrupts.clear();
         void this.options.checkpoint?.clear?.().catch(noop);
     }
     /**
-     * A write waiting on a person: end the AG-UI run with an interrupt, and
-     * hold the agent's call until `resume` answers it or the turn is stopped.
+     * A write waiting on a person: persist a durable interrupt checkpoint, end the
+     * AG-UI run with an interrupt, and hold the agent's call until `resume` answers
+     * it or the turn is stopped.
      */
-    interrupt(request, encoder) {
+    async interrupt(request, encoder, turnStartSeq, normalize = (m) => m.map((x) => ({ ...x }))) {
         const interrupt = {
             id: `approval:${request.toolCallId}`,
             reason: APPROVAL_REASON,
@@ -277,10 +537,41 @@ export class Session {
             toolCallId: request.toolCallId,
             responseSchema: APPROVAL_RESPONSE_SCHEMA,
         };
+        const pendingInterrupt = {
+            interruptId: interrupt.id,
+            toolCallId: request.toolCallId,
+            tool: request.tool,
+            args: request.args,
+            description: request.description,
+        };
+        const snapshot = request.checkpointSnapshot;
+        const committed = snapshot?.committed ?? false;
+        const pendingState = {
+            interrupts: [pendingInterrupt],
+            completedResults: [...(snapshot?.completedResults ?? [])],
+            committed,
+            ...(turnStartSeq !== undefined ? { turnStartSeq } : {}),
+        };
+        const transcript = snapshot ? normalize(snapshot.messages) : this.transcript;
+        this.activeInterrupts.set(interrupt.id, pendingInterrupt);
+        await this.saveCheckpoint({
+            status: 'waiting_approval',
+            kind: 'interrupt',
+            committed,
+            turnStartSeq,
+            transcript,
+            thread: this.thread,
+            pending: pendingState,
+        });
+        if (request.signal.aborted) {
+            this.activeInterrupts.delete(interrupt.id);
+            return { allow: false, tell: declinedMessage(request.tool, 'declined') };
+        }
         return new Promise((resolve) => {
             const settle = (verdict) => {
                 request.signal.removeEventListener('abort', onAbort);
                 this.pending.delete(interrupt.id);
+                this.activeInterrupts.delete(interrupt.id);
                 resolve(verdict);
             };
             // Stopped while waiting: nothing ran, and the loop sees the abort next.

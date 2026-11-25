@@ -15,5 +15,5 @@ export * from './stall.js';
 export { extractJson } from './structured.js';
 export * from './text.js';
 export * from './tools.js';
-export { SemanticConventions, SpanStatusCode, safeJson, safeMessagesJson, setTraceFilter, withSpanKind, } from './tracing.js';
+export { SemanticConventions, SpanStatusCode, safeJson, safeMessagesJson, setTraceFilter, withSpanKind, withTraceFilter, } from './tracing.js';
 //# sourceMappingURL=index.js.map

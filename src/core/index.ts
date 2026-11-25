@@ -22,6 +22,7 @@ export {
   safeMessagesJson,
   setTraceFilter,
   withSpanKind,
+  withTraceFilter,
   type Attributes,
   type Span,
   type SpanKind,
