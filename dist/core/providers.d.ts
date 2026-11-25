@@ -107,6 +107,15 @@ export type ModelRouteChain = readonly [ModelRoute, ...ModelRoute[]];
  *   `reasoning_details` on the response.
  */
 export type ReasoningDialect = 'lmstudio' | 'openrouter' | 'omlx';
+export interface OpenAICompatibleClient {
+    chat: {
+        completions: {
+            create(body: OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming, options?: {
+                signal?: AbortSignal | null;
+            }): AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk> | PromiseLike<AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>>;
+        };
+    };
+}
 export declare class OpenAICompatibleProvider implements ChatProvider {
     private readonly client;
     readonly providerName: ReasoningDialect;
@@ -114,7 +123,7 @@ export declare class OpenAICompatibleProvider implements ChatProvider {
      * @param providerName The backend, which also fixes how reasoning is spelled
      *   on the wire. Shown in logs and traces.
      */
-    constructor(client: OpenAI, providerName: ReasoningDialect);
+    constructor(client: OpenAICompatibleClient, providerName: ReasoningDialect);
     chat(messages: ChatMessage[], opts: ChatOptions): Promise<ChatMessage>;
     private chatInner;
     private reasoningParams;

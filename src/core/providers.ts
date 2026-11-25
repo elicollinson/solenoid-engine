@@ -142,13 +142,26 @@ function parseToolArguments(raw: string): unknown {
   }
 }
 
+export interface OpenAICompatibleClient {
+  chat: {
+    completions: {
+      create(
+        body: OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming,
+        options?: { signal?: AbortSignal | null }
+      ):
+        | AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>
+        | PromiseLike<AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>>;
+    };
+  };
+}
+
 export class OpenAICompatibleProvider implements ChatProvider {
   /**
    * @param providerName The backend, which also fixes how reasoning is spelled
    *   on the wire. Shown in logs and traces.
    */
   constructor(
-    private readonly client: OpenAI,
+    private readonly client: OpenAICompatibleClient,
     readonly providerName: ReasoningDialect
   ) {}
 
