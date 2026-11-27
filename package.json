@@ -51,10 +51,14 @@
     "verify": "bun run lint && bun run typecheck && bun test tests/core tests/harness tests/mcp tests/display && bun run build"
   },
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/elicollinson/solenoid-engine.git"
+  },
   "dependencies": {
     "@ag-ui/core": "1.0.3",
     "@arizeai/openinference-semantic-conventions": "^2",
-    "@elicollinson/solenoid-security": "file:../solenoid-security",
+    "@elicollinson/solenoid-security": "github:elicollinson/solenoid-security#ee3f9e00aeb22e0c0b34656b09a39b00c49fd761",
     "@modelcontextprotocol/sdk": "^1.12.1",
     "@opentelemetry/api": "^1.9.0",
     "openai": "^6",
