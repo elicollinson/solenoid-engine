@@ -2,6 +2,7 @@ import { AgentAbortedError, } from '../core/index.js';
 import { TurnEncoder } from './ag-ui/encoder.js';
 import { SOLENOID_METADATA_KEY, applyEvent } from './ag-ui/reducer.js';
 import { declinedMessage, describeRunError } from './messages.js';
+import { formatSkillInvocationContext } from './skills.js';
 /** The interrupt reason for a write waiting on a person. */
 export const APPROVAL_REASON = 'tool_approval';
 /** What an approval interrupt expects back: `{ approved: boolean }`. */
@@ -168,6 +169,24 @@ export class Session {
         const status = this.options.background?.status();
         const user = { role: 'user', content: text, origin };
         const sent = status ? { ...user, content: `${text}\n\n${status}` } : user;
+        // Resolve explicit `/<skill-name> [args]` slash invocations for user turns.
+        // Instructions flow through ephemeral `turnContext` so static system prompts
+        // stay KV-cache immutable and the saved transcript keeps the user's raw line.
+        let skillTurnContext;
+        if (role === 'user' && this.options.skillRuntime) {
+            const invoked = await this.options.skillRuntime.resolveSlash(text);
+            if (invoked) {
+                const groupsByName = new Map((this.options.toolGroups ?? []).map((g) => [g.name, g]));
+                const pairedGroups = (invoked.skill.toolGroups ?? [])
+                    .map((name) => groupsByName.get(name))
+                    .filter((g) => Boolean(g));
+                skillTurnContext = formatSkillInvocationContext(invoked.skill, invoked.args, pairedGroups);
+            }
+        }
+        const baseTurnContext = this.options.turnContext;
+        const composedTurnContext = skillTurnContext
+            ? () => [baseTurnContext?.(), skillTurnContext].filter(Boolean).join('\n\n')
+            : baseTurnContext;
         // The agent copies its input, so the sent message is found by its text.
         const kept = (messages) => {
             const at = messages.findLastIndex((m) => m.role === 'user' && m.content === sent.content);
@@ -223,7 +242,7 @@ export class Session {
                         signal,
                         onEvent: (event) => encoder.handle(event),
                         approve: this.options.policy?.(ask) ?? ask,
-                        turnContext: this.options.turnContext,
+                        ...(composedTurnContext ? { turnContext: composedTurnContext } : {}),
                         onToolSettled: this.options.onToolSettled,
                         onStepCheckpoint,
                     });

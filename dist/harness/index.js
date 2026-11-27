@@ -17,6 +17,7 @@ export { DEFAULT_PERMISSION_MODE, capabilityFor, resolvePermission, resolveScope
 export * from './profile.js';
 export * from './prompt.js';
 export * from './session.js';
+export * from './skills.js';
 export * from './subagents.js';
 export * from './toolGroups.js';
 //# sourceMappingURL=index.js.map

@@ -187,20 +187,21 @@ export async function createHarness(settings, options = {}) {
         return (ask) => withPermissions((tool) => resolvePermission(settings.approvals.rules, agentRules, tool), ask);
     };
     const readOnlyPolicy = (ask) => withPermissions((tool) => resolvePermission(settings.approvals.rules, { '*': 'deny' }, tool), ask);
-    /** What a profile comes to on this harness: its agent's name, tools, groups and prompt. */
+    /** What a profile comes to on this harness: its agent's name, tools, groups, skills and prompt. */
     const resolve = (profile) => {
-        const { held, groups, all } = resolveProfileTools(tools, profile);
+        const { held, groups, all, skillRuntime } = resolveProfileTools(tools, profile);
         return {
             name: profile.name ?? 'solenoid',
             heldTools: held,
             toolGroups: groups,
             agentTools: all,
+            skillRuntime,
             prompt: profile.systemPrompt ?? systemPrompt,
         };
     };
     const openSession = (profile = {}, restored) => {
         const threadId = restored?.threadId ?? crypto.randomUUID();
-        const { name, heldTools, toolGroups, agentTools, prompt } = resolve(profile);
+        const { name, heldTools, toolGroups, agentTools, skillRuntime, prompt } = resolve(profile);
         const policy = policyFor(profile);
         const manager = profile.canSpawn
             ? new SubagentManager({
@@ -244,6 +245,8 @@ export async function createHarness(settings, options = {}) {
             checkpoint: checkpointerFor(threadId),
             approve: profile.approve,
             policy,
+            ...(profile.turnContext ? { turnContext: profile.turnContext } : {}),
+            ...(skillRuntime ? { skillRuntime, toolGroups } : {}),
             background: manager,
             onClose: () => {
                 manager?.close();

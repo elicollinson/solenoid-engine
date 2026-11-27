@@ -15,6 +15,7 @@
  */
 import { authoredText } from '@elicollinson/solenoid-security';
 import { toolName, } from '../core/index.js';
+import { SkillCatalogRuntime, collectInitialSkills, skillOpener, } from './skills.js';
 import { toolGroupOpener } from './toolGroups.js';
 /**
  * Declare a profile once, where its prompt is written: the prompt is
@@ -48,7 +49,20 @@ export function resolveProfileTools(base, profile) {
         .map((group) => ({ ...group, tools: allowed(group.tools) }))
         .filter((group) => group.tools.length);
     const opener = toolGroupOpener(groups);
-    return { held, groups, all: [...held, ...(opener ? [opener] : [])] };
+    const initialSkills = collectInitialSkills(profile.skills, profile.skillStore);
+    const hasSkills = initialSkills.length > 0 || Boolean(profile.skillStore);
+    const skillRuntime = hasSkills
+        ? new SkillCatalogRuntime(initialSkills, profile.skillStore)
+        : undefined;
+    const openSkillTool = skillRuntime
+        ? skillOpener(skillRuntime, groups, Boolean(profile.skillStore))
+        : undefined;
+    return {
+        held,
+        groups,
+        all: [...held, ...(opener ? [opener] : []), ...(openSkillTool ? [openSkillTool] : [])],
+        ...(skillRuntime ? { skillRuntime } : {}),
+    };
 }
 /**
  * What the agent holds from the start: the base tools less the excluded ones,

@@ -16,6 +16,7 @@
 import { type ToolVerdict } from '@elicollinson/solenoid-security';
 import { type AgentTool, type ApprovalHandler, type ApprovalRequest, type ModelRouteChain, type Reviewer, type ThinkLevel, type ToolSettledInfo, type TraceFilter } from '../core/index.js';
 import type { PermissionRules } from './permissions.js';
+import { type Skill, SkillCatalogRuntime, type SkillStore } from './skills.js';
 import { type ToolGroup } from './toolGroups.js';
 export interface SubagentDeferRequest extends ApprovalRequest {
     subagentId: string;
@@ -39,6 +40,13 @@ export interface AgentProfile {
      * closed; to hold one open from the start, pass its tools in `tools`.
      */
     toolGroups?: ToolGroup[];
+    /**
+     * Reusable skills the agent may open on demand (`open_skill`) or that the
+     * operator may invoke via `/<name>` slash commands (./skills.ts).
+     */
+    skills?: readonly Skill[];
+    /** Optional dynamic skill backing store (e.g. SQLite) consulted live by `open_skill` and `Session`. */
+    skillStore?: SkillStore;
     /**
      * Hold no write tool at all: base, own and group tools alike. For an agent
      * that reads text a stranger wrote, so that text cannot steer it into a
@@ -102,6 +110,7 @@ export declare function resolveProfileTools(base: readonly AgentTool[], profile:
     held: AgentTool[];
     groups: ToolGroup[];
     all: AgentTool[];
+    skillRuntime?: SkillCatalogRuntime;
 };
 /**
  * What the agent holds from the start: the base tools less the excluded ones,

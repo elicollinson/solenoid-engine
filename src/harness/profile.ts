@@ -26,6 +26,13 @@ import {
   toolName,
 } from '../core/index.js';
 import type { PermissionRules } from './permissions.js';
+import {
+  type Skill,
+  SkillCatalogRuntime,
+  type SkillStore,
+  collectInitialSkills,
+  skillOpener,
+} from './skills.js';
 import { type ToolGroup, toolGroupOpener } from './toolGroups.js';
 
 export interface SubagentDeferRequest extends ApprovalRequest {
@@ -51,6 +58,13 @@ export interface AgentProfile {
    * closed; to hold one open from the start, pass its tools in `tools`.
    */
   toolGroups?: ToolGroup[];
+  /**
+   * Reusable skills the agent may open on demand (`open_skill`) or that the
+   * operator may invoke via `/<name>` slash commands (./skills.ts).
+   */
+  skills?: readonly Skill[];
+  /** Optional dynamic skill backing store (e.g. SQLite) consulted live by `open_skill` and `Session`. */
+  skillStore?: SkillStore;
   /**
    * Hold no write tool at all: base, own and group tools alike. For an agent
    * that reads text a stranger wrote, so that text cannot steer it into a
@@ -120,7 +134,12 @@ export function defineProfile(profile: AgentProfile): AgentProfile {
 export function resolveProfileTools(
   base: readonly AgentTool[],
   profile: AgentProfile
-): { held: AgentTool[]; groups: ToolGroup[]; all: AgentTool[] } {
+): {
+  held: AgentTool[];
+  groups: ToolGroup[];
+  all: AgentTool[];
+  skillRuntime?: SkillCatalogRuntime;
+} {
   const excluded = new Set(profile.exclude);
   const kept = base.filter((tool) => !excluded.delete(toolName(tool)));
   if (excluded.size) {
@@ -137,7 +156,22 @@ export function resolveProfileTools(
     .map((group) => ({ ...group, tools: allowed(group.tools) }))
     .filter((group) => group.tools.length);
   const opener = toolGroupOpener(groups);
-  return { held, groups, all: [...held, ...(opener ? [opener] : [])] };
+
+  const initialSkills = collectInitialSkills(profile.skills, profile.skillStore);
+  const hasSkills = initialSkills.length > 0 || Boolean(profile.skillStore);
+  const skillRuntime = hasSkills
+    ? new SkillCatalogRuntime(initialSkills, profile.skillStore)
+    : undefined;
+  const openSkillTool = skillRuntime
+    ? skillOpener(skillRuntime, groups, Boolean(profile.skillStore))
+    : undefined;
+
+  return {
+    held,
+    groups,
+    all: [...held, ...(opener ? [opener] : []), ...(openSkillTool ? [openSkillTool] : [])],
+    ...(skillRuntime ? { skillRuntime } : {}),
+  };
 }
 
 /**

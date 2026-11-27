@@ -48,6 +48,8 @@ import type {
   SessionStatus,
 } from './checkpoints.js';
 import { declinedMessage, describeRunError } from './messages.js';
+import { type SkillCatalogRuntime, formatSkillInvocationContext } from './skills.js';
+import type { ToolGroup } from './toolGroups.js';
 
 /** The interrupt reason for a write waiting on a person. */
 export const APPROVAL_REASON = 'tool_approval';
@@ -140,6 +142,10 @@ export interface SessionOptions {
   policy?: (ask: ApprovalHandler) => ApprovalHandler;
   /** Ephemeral per-turn context appended to latest user message (KV-cache friendly). */
   turnContext?: () => string | undefined;
+  /** Optional runtime skill catalog enabling direct `/<skill-name>` slash invocation. */
+  skillRuntime?: SkillCatalogRuntime;
+  /** Profile's permitted tool groups, used to include paired briefings on `/<skill-name>`. */
+  toolGroups?: readonly ToolGroup[];
   /** Hook fired when a tool settles. */
   onToolSettled?: (info: ToolSettledInfo) => void | Promise<void>;
   /** Called once by `close`, for whatever the session holds (its subagents). */
@@ -351,6 +357,24 @@ export class Session {
     const status = this.options.background?.status();
     const user: ChatMessage = { role: 'user', content: text, origin };
     const sent: ChatMessage = status ? { ...user, content: `${text}\n\n${status}` } : user;
+    // Resolve explicit `/<skill-name> [args]` slash invocations for user turns.
+    // Instructions flow through ephemeral `turnContext` so static system prompts
+    // stay KV-cache immutable and the saved transcript keeps the user's raw line.
+    let skillTurnContext: string | undefined;
+    if (role === 'user' && this.options.skillRuntime) {
+      const invoked = await this.options.skillRuntime.resolveSlash(text);
+      if (invoked) {
+        const groupsByName = new Map((this.options.toolGroups ?? []).map((g) => [g.name, g]));
+        const pairedGroups = (invoked.skill.toolGroups ?? [])
+          .map((name) => groupsByName.get(name))
+          .filter((g): g is ToolGroup => Boolean(g));
+        skillTurnContext = formatSkillInvocationContext(invoked.skill, invoked.args, pairedGroups);
+      }
+    }
+    const baseTurnContext = this.options.turnContext;
+    const composedTurnContext = skillTurnContext
+      ? () => [baseTurnContext?.(), skillTurnContext].filter(Boolean).join('\n\n')
+      : baseTurnContext;
     // The agent copies its input, so the sent message is found by its text.
     const kept = (messages: readonly ChatMessage[]) => {
       const at = messages.findLastIndex((m) => m.role === 'user' && m.content === sent.content);
@@ -406,7 +430,7 @@ export class Session {
             signal,
             onEvent: (event) => encoder.handle(event),
             approve: this.options.policy?.(ask) ?? ask,
-            turnContext: this.options.turnContext,
+            ...(composedTurnContext ? { turnContext: composedTurnContext } : {}),
             onToolSettled: this.options.onToolSettled,
             onStepCheckpoint,
           });

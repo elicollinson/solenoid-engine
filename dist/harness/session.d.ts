@@ -24,6 +24,8 @@ import type { ToolVerdict } from '@elicollinson/solenoid-security';
 import { type Agent, type ApprovalHandler, type ApprovalRequest, type ChatMessage, type ToolSettledInfo } from '../core/index.js';
 import { type EncoderSink, TurnEncoder } from './ag-ui/encoder.js';
 import type { CheckpointKind, PendingCheckpointState, PendingInterrupt, SavedCheckpointMeta, SessionStatus } from './checkpoints.js';
+import { type SkillCatalogRuntime } from './skills.js';
+import type { ToolGroup } from './toolGroups.js';
 /** The interrupt reason for a write waiting on a person. */
 export declare const APPROVAL_REASON = "tool_approval";
 export interface SendOptions {
@@ -103,6 +105,10 @@ export interface SessionOptions {
     policy?: (ask: ApprovalHandler) => ApprovalHandler;
     /** Ephemeral per-turn context appended to latest user message (KV-cache friendly). */
     turnContext?: () => string | undefined;
+    /** Optional runtime skill catalog enabling direct `/<skill-name>` slash invocation. */
+    skillRuntime?: SkillCatalogRuntime;
+    /** Profile's permitted tool groups, used to include paired briefings on `/<skill-name>`. */
+    toolGroups?: readonly ToolGroup[];
     /** Hook fired when a tool settles. */
     onToolSettled?: (info: ToolSettledInfo) => void | Promise<void>;
     /** Called once by `close`, for whatever the session holds (its subagents). */
