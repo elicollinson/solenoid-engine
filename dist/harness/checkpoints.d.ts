@@ -126,9 +126,12 @@ export declare function deriveSessionTitle(transcript: readonly ChatMessage[], f
 export declare class SqliteCheckpointStore implements CheckpointStore {
     readonly filePath: string;
     private readonly db;
+    private readonly folds;
     private closed;
     constructor(filePath?: string);
     private initSchema;
+    /** A session's stored records, oldest first, as stored. */
+    private storedRecords;
     save(input: SaveCheckpointInput): Promise<SavedCheckpointMeta>;
     saveSync(input: SaveCheckpointInput): SavedCheckpointMeta;
     /**
@@ -143,6 +146,8 @@ export declare class SqliteCheckpointStore implements CheckpointStore {
     renameDevice(deviceId: string, newName: string, oldName?: string): Promise<number>;
     reconcileOrphaned(): Promise<ReconciledSession[]>;
     delete(sessionId: string): Promise<void>;
+    /** Bytes a session's checkpoints occupy, for measuring how storage grows. */
+    storedBytes(sessionId: string): number;
     close(): Promise<void>;
 }
 /**

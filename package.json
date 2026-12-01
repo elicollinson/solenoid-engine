@@ -58,7 +58,7 @@
   "dependencies": {
     "@ag-ui/core": "1.0.3",
     "@arizeai/openinference-semantic-conventions": "^2",
-    "@elicollinson/solenoid-security": "github:elicollinson/solenoid-security#ee3f9e00aeb22e0c0b34656b09a39b00c49fd761",
+    "@elicollinson/solenoid-security": "github:elicollinson/solenoid-security#02c01f2f551b91ac5ec91e9a8bfc76c6ece5d7b4",
     "@modelcontextprotocol/sdk": "^1.12.1",
     "@opentelemetry/api": "^1.9.0",
     "openai": "^6",

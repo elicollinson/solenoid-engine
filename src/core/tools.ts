@@ -102,6 +102,11 @@ const DONE = z
 export interface ToolContext {
   /** The run's signal: stop when it fires. */
   signal: AbortSignal;
+  /**
+   * The model's id for this call, as on the assistant turn in `messages` that
+   * made it. Absent when a tool is called outside an agent's loop.
+   */
+  toolCallId?: string;
   /** The tools the model was offered this turn, by name: held, and unlocked so far. */
   offered: ReadonlyMap<string, AgentTool>;
   /**

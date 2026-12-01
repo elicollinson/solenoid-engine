@@ -21,7 +21,8 @@
  */
 import type { AGUIEvent, Message, ResumeEntry } from '@ag-ui/core';
 import type { ToolVerdict } from '@elicollinson/solenoid-security';
-import { type Agent, type ApprovalHandler, type ApprovalRequest, type ChatMessage, type ToolSettledInfo } from '../core/index.js';
+import type { z } from 'zod';
+import { type Agent, type ApprovalHandler, type ApprovalRequest, type ChatImage, type ChatMessage, type ToolSettledInfo } from '../core/index.js';
 import { type EncoderSink, TurnEncoder } from './ag-ui/encoder.js';
 import type { CheckpointKind, PendingCheckpointState, PendingInterrupt, SavedCheckpointMeta, SessionStatus } from './checkpoints.js';
 import { type SkillCatalogRuntime } from './skills.js';
@@ -34,9 +35,33 @@ export interface SendOptions {
     signal?: AbortSignal;
     /**
      * Who wrote the message, for the injection screen. A person typing to
-     * their own agent by default; `agent` for a task one agent hands another.
+     * their own agent by default; `agent` for a task one agent hands another;
+     * `external` for a message that carries content somebody else wrote (a
+     * headless run's input), where a flag stops the turn.
      */
-    origin?: 'operator' | 'agent';
+    origin?: 'operator' | 'agent' | 'external';
+    /** Images sent with the message. The model reads them; the thread shows the text. */
+    images?: ChatImage[];
+    /** Kept on the transcript's copy of the message (see ./references.ts). */
+    metadata?: Record<string, unknown>;
+    /** What the thread shows for this message, when the model's copy carries content a person should not be shown. */
+    threadText?: string;
+    /** What the turn's answer must match. The answer is then its JSON text. */
+    schema?: z.ZodType;
+    /** With `schema`: results that may fail it and be sent back before the turn fails. */
+    schemaRepairs?: number;
+}
+/**
+ * The turn stopped at a checkpoint and nothing was saved after it, so the
+ * session can be opened again from that checkpoint and carried on: after an
+ * interrupt its host chose not to wait on (`continueFromInterrupt`), or at a
+ * step boundary it was asked to stop at (`continueTurn`).
+ */
+export declare class SessionSuspendedError extends Error {
+    readonly at: 'interrupt' | 'step';
+    readonly interrupt?: PendingInterrupt | undefined;
+    readonly code = "SESSION_SUSPENDED";
+    constructor(at: 'interrupt' | 'step', interrupt?: PendingInterrupt | undefined);
 }
 export interface ExternalTurnToolCall {
     id?: string;
@@ -103,6 +128,14 @@ export interface SessionOptions {
      * (./permissions.ts); to change who is asked, set `approve`.
      */
     policy?: (ask: ApprovalHandler) => ApprovalHandler;
+    /**
+     * Asked when a write stops for a person, once its interrupt checkpoint is
+     * saved. `wait` (the default) holds the turn for `resume`. `suspend` ends
+     * it there with SessionSuspendedError, leaving that checkpoint as the
+     * session's last word: for a host with nobody at the other end, which
+     * answers later by opening the session again (`continueFromInterrupt`).
+     */
+    onInterrupt?: (interrupt: PendingInterrupt) => 'wait' | 'suspend' | Promise<'wait' | 'suspend'>;
     /** Ephemeral per-turn context appended to latest user message (KV-cache friendly). */
     turnContext?: () => string | undefined;
     /** Optional runtime skill catalog enabling direct `/<skill-name>` slash invocation. */
@@ -168,6 +201,8 @@ export declare class Session {
     private restoredPending;
     private restoredCommitted;
     private closed;
+    /** Set by `requestSuspend`: the turn running now stops at its next step boundary. */
+    private suspendRequested;
     /**
      * Settles once the turn running now has ended and any news turn after it
      * has started; undefined while no turn runs.
@@ -207,6 +242,15 @@ export declare class Session {
      */
     send(text: string, options: SendOptions): Promise<string>;
     private run;
+    /**
+     * Stop the turn running now at its next step boundary: once the tool calls
+     * of the step in progress have finished and their checkpoint is saved. The
+     * turn rejects with SessionSuspendedError and `continueTurn` carries it on.
+     * A turn that ends before another step simply ends.
+     */
+    requestSuspend(): void;
+    /** The turn's own signal, following the caller's, so the session can end the turn itself. */
+    private openControl;
     private turn;
     private saveCheckpoint;
     /** Pending interrupts: both live active interrupts and any restored from a durable checkpoint. */
@@ -223,7 +267,17 @@ export declare class Session {
      * after a process restart (no in-memory waiter exists).
      */
     continueFromInterrupt(entries: ResumeEntry[], options: SendOptions): Promise<string>;
-    private runContinuedInterrupt;
+    /**
+     * Carry on a turn that was cut off at a checkpoint (a suspension at a step
+     * boundary, a restart, a model server that went away): no message is added,
+     * and the model is asked again from where the transcript stands. A step
+     * whose tool calls never all finished is dropped first, so the model asks
+     * for it again; with nothing committed in the turn, nothing is repeated
+     * that changed anything.
+     */
+    continueTurn(options: SendOptions): Promise<string>;
+    private queueResumedTurn;
+    private resumeTurn;
     /** Answer interrupts the last run ended on. Each opens the run that continues it. */
     resume(entries: ResumeEntry[]): void;
     clear(): void;

@@ -14,6 +14,11 @@
  *   the session profile (never escalating past `readOnly` or `exclude`).
  * - Storage is decoupled via `SkillStore` so host apps can back skills with
  *   SQLite, files, or in-memory fixtures while sharing the exact engine runtime.
+ *
+ * A skill is also the one definition of an unattended task (./headless/): the
+ * same record says what tools it holds, which writes it may attempt, what it
+ * takes and what it answers with. Those fields are declarations. None of them
+ * grants anything: whether a declared write may run is a person's decision.
  */
 import { authoredText } from '@elicollinson/solenoid-security';
 import { z } from 'zod';
@@ -21,6 +26,147 @@ import { defineTool, toolName, } from '../core/index.js';
 export const OPEN_SKILL = 'open_skill';
 /** Lowercase slug valid for both `open_skill` arguments and `/<name>` slash invocations. */
 export const SKILL_NAME_RE = /^[a-z][a-z0-9_-]*$/;
+const FIELD_NAME_RE = /^[a-zA-Z][a-zA-Z0-9_]*$/;
+const CAPABILITY_RE = /^[a-z][a-z0-9-]*\.write$/;
+/** Model calls per turn for a skill that names no limit of its own. */
+export const DEFAULT_SKILL_MAX_STEPS = 25;
+/** A skill's parameter fields, in order. */
+export const skillParamFields = (skill) => (skill.inputs ?? []).filter((field) => field.kind !== 'ref');
+/** The field a skill takes content through, if it takes any. */
+export const skillRefField = (skill) => (skill.inputs ?? []).find((field) => field.kind === 'ref');
+/** Everything wrong with a skill's unattended fields, as sentences. Empty when it is sound. */
+export function skillDefinitionProblems(skill) {
+    const problems = [];
+    const names = new Set();
+    for (const field of skill.inputs ?? []) {
+        if (!FIELD_NAME_RE.test(field.name))
+            problems.push(`Input "${field.name}" is not a valid name`);
+        if (names.has(field.name))
+            problems.push(`Input "${field.name}" is declared twice`);
+        names.add(field.name);
+        if (field.kind === 'ref') {
+            if (!field.accepts.length)
+                problems.push(`Input "${field.name}" accepts no media`);
+            if (field.max !== undefined && (!Number.isInteger(field.max) || field.max < 1)) {
+                problems.push(`Input "${field.name}" has an invalid max`);
+            }
+        }
+    }
+    if ((skill.inputs ?? []).filter((field) => field.kind === 'ref').length > 1) {
+        problems.push('A skill takes content through at most one input');
+    }
+    const outputs = new Set();
+    for (const field of skill.output ?? []) {
+        if (!FIELD_NAME_RE.test(field.name))
+            problems.push(`Output "${field.name}" is not a valid name`);
+        if (outputs.has(field.name))
+            problems.push(`Output "${field.name}" is declared twice`);
+        outputs.add(field.name);
+        if (field.kind === 'enum' && !field.values.length) {
+            problems.push(`Output "${field.name}" is an enum with no values`);
+        }
+    }
+    for (const capability of skill.capabilities ?? []) {
+        if (!CAPABILITY_RE.test(capability)) {
+            problems.push(`Capability "${capability}" is not of the form <family>.write`);
+        }
+    }
+    if (skill.maxSteps !== undefined && (!Number.isInteger(skill.maxSteps) || skill.maxSteps < 1)) {
+        problems.push('maxSteps must be a positive whole number');
+    }
+    for (const name of skill.subagentSkills ?? []) {
+        if (!SKILL_NAME_RE.test(name))
+            problems.push(`Subagent skill "${name}" is not a valid skill name`);
+        if (name === skill.name)
+            problems.push('A skill cannot queue itself');
+    }
+    return problems;
+}
+/**
+ * Parameters as a skill wants them: defaults filled, `"24"` read as a number
+ * and `"true"` as a boolean (a form sends strings), nothing unknown let
+ * through. A blank value is an absent one.
+ */
+export function parseSkillParams(skill, raw) {
+    const fields = skillParamFields(skill);
+    const known = new Set(fields.map((field) => field.name));
+    const given = raw ?? {};
+    const unknown = Object.keys(given).filter((name) => !known.has(name));
+    if (unknown.length) {
+        return {
+            ok: false,
+            error: `"${skill.name}" takes no parameter called ${unknown.join(', ')}; it takes ${[...known].join(', ') || 'none'}`,
+        };
+    }
+    const params = {};
+    for (const field of fields) {
+        const value = given[field.name];
+        const blank = value === undefined || value === null || value === '';
+        if (blank) {
+            if (field.default !== undefined)
+                params[field.name] = field.default;
+            else if (field.required)
+                return { ok: false, error: `"${field.name}" is required` };
+            continue;
+        }
+        if (field.kind === 'text') {
+            if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') {
+                return { ok: false, error: `"${field.name}" must be text` };
+            }
+            params[field.name] = String(value);
+        }
+        else if (field.kind === 'number') {
+            const number = typeof value === 'number' ? value : Number(String(value).trim());
+            if (!Number.isFinite(number))
+                return { ok: false, error: `"${field.name}" must be a number` };
+            params[field.name] = number;
+        }
+        else {
+            const text = String(value).trim().toLowerCase();
+            if (typeof value !== 'boolean' && text !== 'true' && text !== 'false') {
+                return { ok: false, error: `"${field.name}" must be true or false` };
+            }
+            params[field.name] = typeof value === 'boolean' ? value : text === 'true';
+        }
+    }
+    return { ok: true, params };
+}
+/** The schema a skill's answer must match, or undefined when its answer is its text. */
+export function skillOutputSchema(skill) {
+    if (!skill.output?.length)
+        return undefined;
+    const shape = {};
+    for (const field of skill.output) {
+        let type = field.kind === 'enum'
+            ? z.enum(field.values)
+            : field.kind === 'number'
+                ? z.number()
+                : field.kind === 'boolean'
+                    ? z.boolean()
+                    : z.string();
+        if (field.description)
+            type = type.describe(field.description);
+        shape[field.name] = field.required === false ? type.optional() : type;
+    }
+    return z.object(shape);
+}
+/** How often each value of each `enum` output field was answered, over `outputs`. */
+export function tallyOutputs(skill, outputs) {
+    const tally = {};
+    for (const field of skill.output ?? []) {
+        if (field.kind !== 'enum')
+            continue;
+        const counts = {};
+        for (const output of outputs) {
+            const value = output?.[field.name];
+            if (typeof value === 'string')
+                counts[value] = (counts[value] ?? 0) + 1;
+        }
+        if (Object.keys(counts).length)
+            tally[field.name] = counts;
+    }
+    return tally;
+}
 /** Validate a skill definition and register trusted literal copy with `authoredText`. */
 export function defineSkill(skill) {
     if (!SKILL_NAME_RE.test(skill.name)) {
@@ -32,6 +178,9 @@ export function defineSkill(skill) {
     if (!skill.instructions.trim()) {
         throw new Error(`Skill "${skill.name}" must have non-empty instructions`);
     }
+    const problems = skillDefinitionProblems(skill);
+    if (problems.length)
+        throw new Error(`Skill "${skill.name}": ${problems.join('; ')}`);
     authoredText.offer(`skill:${skill.name}:description`, skill.description);
     authoredText.offer(`skill:${skill.name}:instructions`, skill.instructions);
     return skill;

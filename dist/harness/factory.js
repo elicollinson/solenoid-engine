@@ -18,6 +18,7 @@ import { createCheckpointStore, } from './checkpoints.js';
 import { resolvePermission, withPermissions } from './permissions.js';
 import { profilePermissions, resolveProfileTools } from './profile.js';
 import { DEFAULT_SYSTEM_PROMPT, SUBAGENT_GUIDE, SUBAGENT_ROLE, SUMMARIZER_PROMPT, withToday, } from './prompt.js';
+import { dehydrateMessages, hydrateMessages, needsHydration, } from './references.js';
 import { Session, declineUnattended, encodeTurn } from './session.js';
 import { SubagentManager } from './subagents.js';
 /** Local OpenAI-compatible servers accept any placeholder key when auth is off; the SDK requires one. */
@@ -169,6 +170,8 @@ export async function createHarness(settings, options = {}) {
         ? {
             save: (cp) => checkpoints.save({
                 ...cp,
+                // A reference is saved, never what it resolved to.
+                transcript: dehydrateMessages(cp.transcript),
                 sessionId,
                 ...(parentId ? { parentId } : {}),
                 device: settings.device,
@@ -199,10 +202,10 @@ export async function createHarness(settings, options = {}) {
             prompt: profile.systemPrompt ?? systemPrompt,
         };
     };
-    const openSession = (profile = {}, restored) => {
-        const threadId = restored?.threadId ?? crypto.randomUUID();
+    const openSession = (profile = {}, restored, placement = {}) => {
+        const threadId = restored?.threadId ?? placement.threadId ?? crypto.randomUUID();
         const { name, heldTools, toolGroups, agentTools, skillRuntime, prompt } = resolve(profile);
-        const policy = policyFor(profile);
+        const policy = profile.policy ?? policyFor(profile);
         const manager = profile.canSpawn
             ? new SubagentManager({
                 tools: heldTools,
@@ -242,9 +245,10 @@ export async function createHarness(settings, options = {}) {
             initialThread: restored?.thread,
             initialPending: restored?.pending,
             initialCommitted: restored?.committed,
-            checkpoint: checkpointerFor(threadId),
+            checkpoint: checkpointerFor(threadId, placement.parentId),
             approve: profile.approve,
             policy,
+            ...(profile.onInterrupt ? { onInterrupt: profile.onInterrupt } : {}),
             ...(profile.turnContext ? { turnContext: profile.turnContext } : {}),
             ...(skillRuntime ? { skillRuntime, toolGroups } : {}),
             background: manager,
@@ -256,7 +260,7 @@ export async function createHarness(settings, options = {}) {
         sessions.add(session);
         return session;
     };
-    const createSession = (profile = {}) => openSession(profile);
+    const createSession = (profile = {}, placement = {}) => openSession(profile, undefined, placement);
     const resumeSession = async (sessionIdOrPrefix, profile = {}) => {
         if (!checkpoints) {
             throw new Error('Checkpoints are disabled in settings (checkpoints.enabled: false).');
@@ -266,13 +270,16 @@ export async function createHarness(settings, options = {}) {
         if (!loaded) {
             throw new Error(key ? `No saved session matching "${key}".` : 'No saved sessions to resume.');
         }
+        const transcript = needsHydration(loaded.checkpoint.transcript)
+            ? await hydrateMessages(loaded.checkpoint.transcript, options.references)
+            : loaded.checkpoint.transcript;
         const session = openSession(profile, {
             threadId: loaded.session.id,
-            transcript: loaded.checkpoint.transcript,
+            transcript,
             thread: loaded.checkpoint.thread,
             pending: loaded.checkpoint.pending,
             committed: loaded.checkpoint.committed,
-        });
+        }, loaded.session.parentId ? { parentId: loaded.session.parentId } : {});
         return {
             session,
             summary: loaded.session,

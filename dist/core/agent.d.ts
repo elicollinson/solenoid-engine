@@ -142,6 +142,11 @@ export interface RunOptions {
     shouldTrace?: TraceFilter;
     /** Resume a crash-interrupted assistant tool step from a saved interrupt checkpoint. */
     resumeStep?: ResumeStepOptions;
+    /**
+     * With a schema: how many results that fail it are sent back for repair
+     * before the run fails. Unlimited by default, so only `maxTurns` bounds it.
+     */
+    schemaRepairs?: number;
 }
 export interface RunResult<T = string> {
     output: T;

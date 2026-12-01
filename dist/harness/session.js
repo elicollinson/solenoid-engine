@@ -11,6 +11,25 @@ const APPROVAL_RESPONSE_SCHEMA = {
     properties: { approved: { type: 'boolean' } },
     required: ['approved'],
 };
+/**
+ * The turn stopped at a checkpoint and nothing was saved after it, so the
+ * session can be opened again from that checkpoint and carried on: after an
+ * interrupt its host chose not to wait on (`continueFromInterrupt`), or at a
+ * step boundary it was asked to stop at (`continueTurn`).
+ */
+export class SessionSuspendedError extends Error {
+    at;
+    interrupt;
+    code = 'SESSION_SUSPENDED';
+    constructor(at, interrupt) {
+        super(at === 'interrupt'
+            ? 'Session suspended at an interrupt'
+            : 'Session suspended at a step boundary');
+        this.at = at;
+        this.interrupt = interrupt;
+        this.name = 'SessionSuspendedError';
+    }
+}
 const noop = () => { };
 /** An approval policy for a session nobody is attending: decline every write, saying so. */
 export function declineUnattended(request) {
@@ -42,12 +61,25 @@ export async function encodeTurn(threadId, sink, opening, run) {
         return result;
     }
     catch (error) {
-        if (error instanceof AgentAbortedError)
+        if (error instanceof AgentAbortedError || error instanceof SessionSuspendedError) {
             encoder.cancel();
+        }
         else
             encoder.fail(describeRunError(error), error.code);
         throw error;
     }
+}
+/** A turn's answer as text: a structured answer is its JSON. */
+const answerText = (output) => typeof output === 'string' ? output : JSON.stringify(output);
+/**
+ * A transcript without an assistant step whose tool calls were never all
+ * answered, or anything after it: what a turn cut off mid-step is carried on
+ * from, so the model asks for the step again.
+ */
+function withoutUnansweredCalls(transcript) {
+    const answered = new Set(transcript.map((m) => m.toolCallId));
+    const cut = transcript.findIndex((m) => m.role === 'assistant' && m.toolCalls?.some((call) => !answered.has(call.id)));
+    return (cut === -1 ? transcript : transcript.slice(0, cut)).map((m) => ({ ...m }));
 }
 export class Session {
     agent;
@@ -60,6 +92,8 @@ export class Session {
     restoredPending;
     restoredCommitted = false;
     closed = false;
+    /** Set by `requestSuspend`: the turn running now stops at its next step boundary. */
+    suspendRequested = false;
     /**
      * Settles once the turn running now has ended and any news turn after it
      * has started; undefined while no turn runs.
@@ -161,13 +195,49 @@ export class Session {
         });
         return turn;
     }
-    async turn(text, role, { onEvent, signal, origin = 'operator' }) {
+    /**
+     * Stop the turn running now at its next step boundary: once the tool calls
+     * of the step in progress have finished and their checkpoint is saved. The
+     * turn rejects with SessionSuspendedError and `continueTurn` carries it on.
+     * A turn that ends before another step simply ends.
+     */
+    requestSuspend() {
+        if (this.running)
+            this.suspendRequested = true;
+    }
+    /** The turn's own signal, following the caller's, so the session can end the turn itself. */
+    openControl(signal) {
+        const controller = new AbortController();
+        const forward = () => controller.abort(signal?.reason);
+        if (signal?.aborted)
+            forward();
+        else
+            signal?.addEventListener('abort', forward, { once: true });
+        const control = {
+            signal: controller.signal,
+            suspended: undefined,
+            suspend: (at, interrupt) => {
+                control.suspended = new SessionSuspendedError(at, interrupt);
+                this.suspendRequested = false;
+                controller.abort();
+            },
+            release: () => signal?.removeEventListener('abort', forward),
+        };
+        return control;
+    }
+    async turn(text, role, { onEvent, signal, origin = 'operator', images, metadata, threadText, schema, schemaRepairs, }) {
         // The model reads where the background work stands with this message,
         // in the same message rather than one of its own, since some chat
         // templates (Gemma's) refuse two user messages in a row. The transcript
         // keeps the words alone, so old snapshots never contradict the current.
         const status = this.options.background?.status();
-        const user = { role: 'user', content: text, origin };
+        const user = {
+            role: 'user',
+            content: text,
+            origin,
+            ...(images?.length ? { images } : {}),
+            ...(metadata ? { metadata } : {}),
+        };
         const sent = status ? { ...user, content: `${text}\n\n${status}` } : user;
         // Resolve explicit `/<skill-name> [args]` slash invocations for user turns.
         // Instructions flow through ephemeral `turnContext` so static system prompts
@@ -207,8 +277,11 @@ export class Session {
         let turnCommitted = false;
         let lastCommittedTranscript;
         let ended = 'idle';
+        const control = this.openControl(signal);
+        this.suspendRequested = false;
+        const opening = { text: threadText ?? text, role };
         try {
-            return await encodeTurn(this.threadId, sink, { text, role }, async (encoder) => {
+            return await encodeTurn(this.threadId, sink, opening, async (encoder) => {
                 opened = true;
                 turnStart = await this.saveCheckpoint({
                     status: 'running',
@@ -226,30 +299,39 @@ export class Session {
                     if (event.kind === 'step_assistant' && !event.messages.at(-1)?.toolCalls?.length) {
                         return;
                     }
+                    const suspending = event.kind === 'step_tools' && this.suspendRequested;
                     await this.saveCheckpoint({
-                        status: 'running',
+                        status: suspending ? 'idle' : 'running',
                         kind: event.kind,
                         committed: turnCommitted,
                         turnStartSeq,
                         transcript: snapshot,
                         thread: this.thread,
                     });
+                    if (suspending)
+                        control.suspend('step');
                 };
                 const ask = this.options.approve ??
-                    ((request) => this.interrupt(request, encoder, turnStartSeq, kept));
+                    ((request) => this.interrupt(request, encoder, control, turnStartSeq, kept));
                 try {
                     const result = await this.agent.runMessages([...this.transcript, sent], {
-                        signal,
+                        signal: control.signal,
                         onEvent: (event) => encoder.handle(event),
                         approve: this.options.policy?.(ask) ?? ask,
                         ...(composedTurnContext ? { turnContext: composedTurnContext } : {}),
                         onToolSettled: this.options.onToolSettled,
                         onStepCheckpoint,
+                        ...(schema ? { schema, schemaRepairs } : {}),
                     });
+                    // It answered before it could stop: there is nothing left to carry on.
+                    control.suspended = undefined;
                     this.transcript = kept(result.messages);
-                    return result.output;
+                    return answerText(result.output);
                 }
                 catch (error) {
+                    // Suspended: the checkpoint it stopped at stands, and nothing is rolled back.
+                    if (control.suspended)
+                        throw control.suspended;
                     // The turn's work is lost unless writes already committed, but what was asked
                     // is kept so a follow-up ("try again", "continue") still has its context.
                     this.transcript = lastCommittedTranscript ?? [...this.transcript, user];
@@ -258,12 +340,14 @@ export class Session {
             });
         }
         catch (error) {
-            if (!(error instanceof AgentAbortedError))
+            if (!(error instanceof AgentAbortedError) && !(error instanceof SessionSuspendedError)) {
                 ended = 'failed';
+            }
             throw error;
         }
         finally {
-            if (opened) {
+            control.release();
+            if (opened && !control.suspended) {
                 await this.saveCheckpoint({
                     status: ended,
                     kind: 'turn_end',
@@ -424,31 +508,63 @@ export class Session {
      * after a process restart (no in-memory waiter exists).
      */
     async continueFromInterrupt(entries, options) {
+        return this.queueResumedTurn(options, entries);
+    }
+    /**
+     * Carry on a turn that was cut off at a checkpoint (a suspension at a step
+     * boundary, a restart, a model server that went away): no message is added,
+     * and the model is asked again from where the transcript stands. A step
+     * whose tool calls never all finished is dropped first, so the model asks
+     * for it again; with nothing committed in the turn, nothing is repeated
+     * that changed anything.
+     */
+    async continueTurn(options) {
+        return this.queueResumedTurn(options);
+    }
+    async queueResumedTurn(options, entries) {
         while (this.running)
             await this.running;
-        const turn = this.runContinuedInterrupt(entries, options);
+        const turn = this.resumeTurn(options, entries);
         this.running = turn.then(noop, noop).then(() => {
             this.running = undefined;
             this.notify();
         });
         return turn;
     }
-    async runContinuedInterrupt(entries, { onEvent, signal }) {
-        const restored = this.restoredPending;
-        if (!restored?.interrupts.length) {
-            throw new Error('No restored pending interrupt to continue');
+    async resumeTurn({ onEvent, signal, schema, schemaRepairs }, entries) {
+        let resumeStep;
+        let turnStartSeq;
+        let turnCommitted = this.restoredCommitted;
+        if (entries) {
+            const restored = this.restoredPending;
+            if (!restored?.interrupts.length) {
+                throw new Error('No restored pending interrupt to continue');
+            }
+            const entry = entries[0];
+            if (!entry) {
+                throw new Error('At least one resume entry is required to continue from interrupt');
+            }
+            const pendingInterrupt = restored.interrupts.find((item) => item.interruptId === entry.interruptId);
+            if (!pendingInterrupt) {
+                throw new Error(`No restored interrupt waiting with id ${entry.interruptId}`);
+            }
+            turnStartSeq = restored.turnStartSeq;
+            turnCommitted = Boolean(restored.committed || this.restoredCommitted);
+            resumeStep = {
+                toolCallId: pendingInterrupt.toolCallId,
+                verdict: verdictFor(entry, pendingInterrupt.tool),
+                completedResults: restored.completedResults,
+                committed: turnCommitted,
+            };
         }
-        const entry = entries[0];
-        if (!entry) {
-            throw new Error('At least one resume entry is required to continue from interrupt');
+        else {
+            const transcript = withoutUnansweredCalls(this.transcript);
+            const last = transcript.at(-1);
+            if (!last || (last.role === 'assistant' && !last.toolCalls?.length)) {
+                throw new Error('Nothing to continue: this session has no turn in progress');
+            }
+            this.transcript = transcript;
         }
-        const pendingInterrupt = restored.interrupts.find((item) => item.interruptId === entry.interruptId);
-        if (!pendingInterrupt) {
-            throw new Error(`No restored interrupt waiting with id ${entry.interruptId}`);
-        }
-        const verdict = verdictFor(entry, pendingInterrupt.tool);
-        const turnStartSeq = restored.turnStartSeq;
-        let turnCommitted = Boolean(restored.committed || this.restoredCommitted);
         let lastCommittedTranscript;
         this.restoredPending = undefined;
         this.restoredCommitted = false;
@@ -460,6 +576,8 @@ export class Session {
             thread: () => this.thread,
         };
         const encoder = new TurnEncoder(this.threadId, sink);
+        const control = this.openControl(signal);
+        this.suspendRequested = false;
         let opened = false;
         let ended = 'idle';
         try {
@@ -473,35 +591,40 @@ export class Session {
                 if (event.kind === 'step_assistant' && !event.messages.at(-1)?.toolCalls?.length) {
                     return;
                 }
+                const suspending = event.kind === 'step_tools' && this.suspendRequested;
                 await this.saveCheckpoint({
-                    status: 'running',
+                    status: suspending ? 'idle' : 'running',
                     kind: event.kind,
                     committed: turnCommitted,
                     turnStartSeq,
                     transcript: snapshot,
                     thread: this.thread,
                 });
+                if (suspending)
+                    control.suspend('step');
             };
-            const ask = this.options.approve ?? ((request) => this.interrupt(request, encoder, turnStartSeq));
+            const ask = this.options.approve ??
+                ((request) => this.interrupt(request, encoder, control, turnStartSeq));
             const result = await this.agent.runMessages(this.transcript, {
-                signal,
+                signal: control.signal,
                 onEvent: (event) => encoder.handle(event),
                 approve: this.options.policy?.(ask) ?? ask,
                 turnContext: this.options.turnContext,
                 onToolSettled: this.options.onToolSettled,
                 onStepCheckpoint,
-                resumeStep: {
-                    toolCallId: pendingInterrupt.toolCallId,
-                    verdict,
-                    completedResults: restored.completedResults,
-                    committed: turnCommitted,
-                },
+                ...(resumeStep ? { resumeStep } : {}),
+                ...(schema ? { schema, schemaRepairs } : {}),
             });
+            control.suspended = undefined;
             this.transcript = result.messages;
             encoder.complete();
-            return result.output;
+            return answerText(result.output);
         }
         catch (error) {
+            if (control.suspended) {
+                encoder.cancel();
+                throw control.suspended;
+            }
             if (lastCommittedTranscript)
                 this.transcript = lastCommittedTranscript;
             if (error instanceof AgentAbortedError) {
@@ -514,7 +637,8 @@ export class Session {
             throw error;
         }
         finally {
-            if (opened) {
+            control.release();
+            if (opened && !control.suspended) {
                 await this.saveCheckpoint({
                     status: ended,
                     kind: 'turn_end',
@@ -548,7 +672,7 @@ export class Session {
      * AG-UI run with an interrupt, and hold the agent's call until `resume` answers
      * it or the turn is stopped.
      */
-    async interrupt(request, encoder, turnStartSeq, normalize = (m) => m.map((x) => ({ ...x }))) {
+    async interrupt(request, encoder, control, turnStartSeq, normalize = (m) => m.map((x) => ({ ...x }))) {
         const interrupt = {
             id: `approval:${request.toolCallId}`,
             reason: APPROVAL_REASON,
@@ -585,6 +709,14 @@ export class Session {
         if (request.signal.aborted) {
             this.activeInterrupts.delete(interrupt.id);
             return { allow: false, tell: declinedMessage(request.tool, 'declined') };
+        }
+        // Nobody to wait on: the checkpoint just saved is where the session
+        // stops. The refusal below never reaches the model, since the turn ends
+        // before its step does; it is answered when the session is opened again.
+        if ((await this.options.onInterrupt?.(pendingInterrupt)) === 'suspend') {
+            this.activeInterrupts.delete(interrupt.id);
+            control.suspend('interrupt', pendingInterrupt);
+            return { allow: false, tell: declinedMessage(request.tool, 'unattended') };
         }
         return new Promise((resolve) => {
             const settle = (verdict) => {
