@@ -7,7 +7,7 @@
       "dependencies": {
         "@ag-ui/core": "1.0.3",
         "@arizeai/openinference-semantic-conventions": "^2",
-        "@elicollinson/solenoid-security": "github:elicollinson/solenoid-security#ee3f9e00aeb22e0c0b34656b09a39b00c49fd761",
+        "@elicollinson/solenoid-security": "github:elicollinson/solenoid-security#5723c37b7bbdda2af999591fad0d4ca46f1fbac8",
         "@modelcontextprotocol/sdk": "^1.12.1",
         "@opentelemetry/api": "^1.9.0",
         "openai": "^6",
@@ -48,7 +48,7 @@
 
     "@biomejs/cli-win32-x64": ["@biomejs/cli-win32-x64@1.9.4", "", { "os": "win32", "cpu": "x64" }, "sha512-8Y5wMhVIPaWe6jw2H+KlEm4wP/f7EW3810ZLmDlrEEy5KvBsb9ECEfu/kMWD484ijfQ8+nIi0giMgu9g1UAuuA=="],
 
-    "@elicollinson/solenoid-security": ["@elicollinson/solenoid-security@github:elicollinson/solenoid-security#ee3f9e0", { "dependencies": { "google-auth-library": "^9.15.1" } }, "elicollinson-solenoid-security-ee3f9e0"],
+    "@elicollinson/solenoid-security": ["@elicollinson/solenoid-security@github:elicollinson/solenoid-security#5723c37", { "dependencies": { "google-auth-library": "^9.15.1" } }, "elicollinson-solenoid-security-5723c37", "sha512-YiEkgl470tK7Cf3ptfVBtekvUZBy5EfWvOnetbtdPcPxAa/kPay3OZHQOmc/X65nlKVnnL8nOu/Yfl/c6oo17g=="],
 
     "@hono/node-server": ["@hono/node-server@2.1.11", "", { "peerDependencies": { "hono": "^4 || ^5.0.0-0" } }, "sha512-KzKz9vl4vvr1vgLHamj+g5uonbrj5NwAdO3yzOS6cd2HjALVeOgTgeZOyAzNxejbkfOOPIcvuf/Tg8l1pEFLog=="],
 

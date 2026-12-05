@@ -15,6 +15,7 @@
  */
 import { type ToolVerdict } from '@elicollinson/solenoid-security';
 import { type AgentTool, type ApprovalHandler, type ApprovalRequest, type ModelRouteChain, type Reviewer, type ThinkLevel, type ToolSettledInfo, type TraceFilter } from '../core/index.js';
+import type { PendingInterrupt } from './checkpoints.js';
 import type { PermissionRules } from './permissions.js';
 import { type Skill, SkillCatalogRuntime, type SkillStore } from './skills.js';
 import { type ToolGroup } from './toolGroups.js';
@@ -68,6 +69,19 @@ export interface AgentProfile {
      * write itself runs with no `approvals.rules` and no `permissions`.
      */
     approve?: ApprovalHandler;
+    /**
+     * What stands in front of whoever is asked, in place of the standing rules
+     * (the person's and `permissions`): given the asker, the handler every
+     * write goes through. For a session whose writes are decided some other
+     * way, such as an unattended run's declared capabilities and grants
+     * (./headless/). Wrap the asker, never drop it.
+     */
+    policy?: (ask: ApprovalHandler) => ApprovalHandler;
+    /**
+     * Asked when a write stops for a person (Session's `onInterrupt`):
+     * `suspend` ends the turn at that checkpoint instead of waiting.
+     */
+    onInterrupt?: (interrupt: PendingInterrupt) => 'wait' | 'suspend' | Promise<'wait' | 'suspend'>;
     /** Optional reviewers attached to this profile's agent (e.g. GraderReviewer). */
     reviewers?: Reviewer[];
     /** Override reasoning level for this profile. */

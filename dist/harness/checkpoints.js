@@ -12,6 +12,11 @@
  *   mirrors to Supabase, and merges remote sessions on load/list so a run from
  *   another device can be resumed locally with its origin/last device shown.
  *
+ * The local store keeps each checkpoint as a delta against the one before it
+ * (./checkpointLog.ts) and folds a session's records on load, so `save` still
+ * takes a snapshot and `load` still returns one. The Supabase mirror stores
+ * snapshots.
+ *
  * Each session and checkpoint stamps both `deviceId` (immutable per machine)
  * and `deviceName` (editable via `/device-name <name>`). Renaming a device
  * updates its historical records in place across both `sessions` and
@@ -23,6 +28,7 @@ import { dirname } from 'node:path';
 import { getSqliteCheckpointPath, getSupabaseCheckpointConfig, } from '../config/index.js';
 import { truncate } from '../core/index.js';
 import { agentLogger } from '../utils/logger.js';
+import { CheckpointFolds, foldRecords, parseFolded } from './checkpointLog.js';
 const TITLE_MAX_CHARS = 72;
 /** Derive a concise one-line session title from the first user message. */
 export function deriveSessionTitle(transcript, fallback = 'Untitled session') {
@@ -47,7 +53,8 @@ function rowToSessionSummary(row) {
         updatedAt: row.updated_at,
     };
 }
-function rowToCheckpointRecord(row) {
+/** The latest row's own fields, with the session's lists as folded from every row up to it. */
+function rowToCheckpointRecord(row, lists) {
     return {
         sessionId: row.session_id,
         seq: row.seq,
@@ -56,15 +63,22 @@ function rowToCheckpointRecord(row) {
         deviceName: row.device_name,
         committed: Boolean(row.committed),
         turnStartSeq: row.turn_start_seq,
-        transcript: JSON.parse(row.transcript),
-        thread: JSON.parse(row.thread),
+        transcript: lists.transcript,
+        thread: lists.thread,
         ...(row.pending ? { pending: JSON.parse(row.pending) } : {}),
         createdAt: row.created_at,
     };
 }
+/**
+ * `PRAGMA user_version` of a checkpoint file whose rows are deltas. A file at
+ * 0 was written as snapshots: only its newest row per session was ever read,
+ * so the rest are dropped and that row stands as the base the log grows from.
+ */
+const LOG_SCHEMA_VERSION = 1;
 export class SqliteCheckpointStore {
     filePath;
     db;
+    folds = new CheckpointFolds();
     closed = false;
     constructor(filePath = ':memory:') {
         this.filePath = filePath;
@@ -129,6 +143,23 @@ export class SqliteCheckpointStore {
       CREATE INDEX IF NOT EXISTS idx_checkpoints_device
       ON checkpoints (device_id);
     `);
+        const version = this.db.query('PRAGMA user_version').get()?.user_version ?? 0;
+        if (version < LOG_SCHEMA_VERSION) {
+            this.db.transaction(() => {
+                this.db.run(`
+          DELETE FROM checkpoints
+          WHERE seq < (SELECT MAX(c.seq) FROM checkpoints c WHERE c.session_id = checkpoints.session_id);
+        `);
+                this.db.run(`PRAGMA user_version = ${LOG_SCHEMA_VERSION};`);
+            })();
+        }
+    }
+    /** A session's stored records, oldest first, as stored. */
+    storedRecords(sessionId) {
+        return this.db
+            .query('SELECT transcript, thread FROM checkpoints WHERE session_id = ?1 ORDER BY seq ASC')
+            .all(sessionId)
+            .map((row) => ({ transcript: JSON.parse(row.transcript), thread: JSON.parse(row.thread) }));
     }
     save(input) {
         return Promise.resolve(this.saveSync(input));
@@ -139,12 +170,14 @@ export class SqliteCheckpointStore {
             const existing = this.db
                 .query('SELECT last_seq, title FROM sessions WHERE id = ?1')
                 .get(input.sessionId);
-            const seq = (existing?.last_seq ?? 0) + 1;
+            const lastSeq = existing?.last_seq ?? 0;
+            const seq = lastSeq + 1;
             const turnStartSeq = input.turnStartSeq ?? seq;
             const title = input.title ??
                 (existing?.title && existing.title !== 'Untitled session'
                     ? existing.title
                     : deriveSessionTitle(input.transcript));
+            const delta = this.folds.delta(input.sessionId, lastSeq, input, () => this.storedRecords(input.sessionId));
             this.db
                 .query(`INSERT INTO sessions (
             id, parent_id, title, status,
@@ -167,10 +200,17 @@ export class SqliteCheckpointStore {
             committed, turn_start_seq,
             transcript, thread, pending, created_at
           ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`)
-                .run(input.sessionId, seq, input.kind, input.device.id, input.device.name, input.committed ? 1 : 0, turnStartSeq, JSON.stringify(input.transcript), JSON.stringify(input.thread), input.pending ? JSON.stringify(input.pending) : null, now);
+                .run(input.sessionId, seq, input.kind, input.device.id, input.device.name, input.committed ? 1 : 0, turnStartSeq, JSON.stringify(delta.transcript), JSON.stringify(delta.thread), input.pending ? JSON.stringify(input.pending) : null, now);
             return { seq, turnStartSeq };
         });
-        return tx();
+        try {
+            return tx();
+        }
+        catch (error) {
+            // The delta was worked out against memory that the failed write never reached.
+            this.folds.forget(input.sessionId);
+            throw error;
+        }
     }
     /**
      * Cache a remote session and checkpoint locally so a remote session can be
@@ -196,8 +236,11 @@ export class SqliteCheckpointStore {
             last_seq = MAX(sessions.last_seq, excluded.last_seq),
             updated_at = excluded.updated_at`)
                 .run(s.id, s.parentId ?? null, s.title, s.status, s.originDeviceId, s.originDeviceName, s.lastDeviceId, s.lastDeviceName, s.lastSeq, s.createdAt, s.updatedAt);
+            // A remote checkpoint is a snapshot: it replaces the local log outright
+            // and becomes the base later saves are deltas against.
+            this.db.query('DELETE FROM checkpoints WHERE session_id = ?1').run(c.sessionId);
             this.db
-                .query(`INSERT OR REPLACE INTO checkpoints (
+                .query(`INSERT INTO checkpoints (
             session_id, seq, kind,
             device_id, device_name,
             committed, turn_start_seq,
@@ -206,6 +249,7 @@ export class SqliteCheckpointStore {
                 .run(c.sessionId, c.seq, c.kind, c.deviceId, c.deviceName, c.committed ? 1 : 0, c.turnStartSeq, JSON.stringify(c.transcript), JSON.stringify(c.thread), c.pending ? JSON.stringify(c.pending) : null, c.createdAt);
         });
         tx();
+        this.folds.forget(s.id);
     }
     load(sessionIdOrPrefix) {
         const key = sessionIdOrPrefix.trim();
@@ -241,9 +285,13 @@ export class SqliteCheckpointStore {
             .get(sessionRow.id);
         if (!cpRow)
             return undefined;
+        const folded = foldRecords(this.storedRecords(sessionRow.id));
         return {
             session: rowToSessionSummary(sessionRow),
-            checkpoint: rowToCheckpointRecord(cpRow),
+            checkpoint: rowToCheckpointRecord(cpRow, {
+                transcript: parseFolded(folded.transcript),
+                thread: parseFolded(folded.thread),
+            }),
         };
     }
     list(limit = 20) {
@@ -317,7 +365,14 @@ export class SqliteCheckpointStore {
     }
     delete(sessionId) {
         this.db.query('DELETE FROM sessions WHERE id = ?1').run(sessionId);
+        this.folds.forget(sessionId);
         return Promise.resolve();
+    }
+    /** Bytes a session's checkpoints occupy, for measuring how storage grows. */
+    storedBytes(sessionId) {
+        return (this.db
+            .query('SELECT SUM(LENGTH(transcript) + LENGTH(thread)) AS bytes FROM checkpoints WHERE session_id = ?1')
+            .get(sessionId)?.bytes ?? 0);
     }
     close() {
         if (!this.closed) {

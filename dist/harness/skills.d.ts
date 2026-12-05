@@ -1,4 +1,6 @@
+import { z } from 'zod';
 import { type AgentTool } from '../core/index.js';
+import type { MediaKind } from './references.js';
 import type { ToolGroup } from './toolGroups.js';
 export declare const OPEN_SKILL = "open_skill";
 /** Lowercase slug valid for both `open_skill` arguments and `/<name>` slash invocations. */
@@ -26,7 +28,91 @@ export interface Skill {
     enabled?: boolean;
     /** Optional origin tag (`builtin`, `user`, etc.). */
     source?: string;
+    /**
+     * The writes this skill may attempt when it runs unattended, as capabilities
+     * (`collections.write`). A write outside this list is refused there. In a
+     * conversation a person is asked about each write as always.
+     */
+    capabilities?: readonly string[];
+    /** What the skill takes: plain parameters, and at most one field of content passed by reference. */
+    inputs?: readonly SkillInputField[];
+    /** What the skill answers with when it runs unattended. Without it, the answer is its text. */
+    output?: readonly SkillOutputField[];
+    /** Model calls per turn when it runs unattended. The only limit: there is no time limit. */
+    maxSteps?: number;
+    /** The skills it may queue as subagents. Empty or absent for a skill that only does its own work. */
+    subagentSkills?: readonly string[];
+    /** Incremented on every edit, so work queued against an older definition is not run with a newer one. */
+    revision?: number;
 }
+export type SkillParamKind = 'text' | 'number' | 'boolean';
+export type SkillParamValue = string | number | boolean;
+/**
+ * One input of a skill. Parameters are plain values; content is a reference.
+ * The line between them is the field's declared kind, never its size: there
+ * is no field that carries content inline.
+ */
+export type SkillInputField = {
+    name: string;
+    label: string;
+    kind: SkillParamKind;
+    required?: boolean;
+    default?: SkillParamValue;
+    help?: string;
+} | {
+    name: string;
+    label: string;
+    kind: 'ref';
+    /** The media the skill can read. An item of another kind is refused when it is queued. */
+    accepts: readonly MediaKind[];
+    required?: boolean;
+    /** The most items one run may be given. One by default. */
+    max?: number;
+    help?: string;
+};
+export type SkillRefField = Extract<SkillInputField, {
+    kind: 'ref';
+}>;
+export type SkillParamField = Exclude<SkillInputField, {
+    kind: 'ref';
+}>;
+/** One field of a skill's answer. An `enum` field is tallied for whoever queued the work. */
+export type SkillOutputField = {
+    name: string;
+    kind: SkillParamKind;
+    description?: string;
+    required?: boolean;
+} | {
+    name: string;
+    kind: 'enum';
+    values: readonly string[];
+    description?: string;
+    required?: boolean;
+};
+/** Model calls per turn for a skill that names no limit of its own. */
+export declare const DEFAULT_SKILL_MAX_STEPS = 25;
+/** A skill's parameter fields, in order. */
+export declare const skillParamFields: (skill: Skill) => SkillParamField[];
+/** The field a skill takes content through, if it takes any. */
+export declare const skillRefField: (skill: Skill) => SkillRefField | undefined;
+/** Everything wrong with a skill's unattended fields, as sentences. Empty when it is sound. */
+export declare function skillDefinitionProblems(skill: Skill): string[];
+/**
+ * Parameters as a skill wants them: defaults filled, `"24"` read as a number
+ * and `"true"` as a boolean (a form sends strings), nothing unknown let
+ * through. A blank value is an absent one.
+ */
+export declare function parseSkillParams(skill: Skill, raw: Readonly<Record<string, unknown>> | undefined): {
+    ok: true;
+    params: Record<string, SkillParamValue>;
+} | {
+    ok: false;
+    error: string;
+};
+/** The schema a skill's answer must match, or undefined when its answer is its text. */
+export declare function skillOutputSchema(skill: Skill): z.ZodType | undefined;
+/** How often each value of each `enum` output field was answered, over `outputs`. */
+export declare function tallyOutputs(skill: Skill, outputs: readonly unknown[]): Record<string, Record<string, number>>;
 /** Storage-agnostic skill backing store (SQLite, filesystem, in-memory, etc.). */
 export interface SkillStore {
     list(): readonly Skill[] | Promise<readonly Skill[]>;

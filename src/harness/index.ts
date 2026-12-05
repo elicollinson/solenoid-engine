@@ -6,8 +6,10 @@
  */
 export * from './ag-ui/encoder.js';
 export * from './ag-ui/reducer.js';
+export * from './checkpointLog.js';
 export * from './checkpoints.js';
 export * from './factory.js';
+export * from './headless/index.js';
 export * from './messages.js';
 // Re-export PERMISSION_MODES via ../config/index.js so src/index.ts (which
 // star-exports both ./harness and ./config) does not hit TS2308 until
@@ -29,6 +31,7 @@ export {
 } from './permissions.js';
 export * from './profile.js';
 export * from './prompt.js';
+export * from './references.js';
 export * from './session.js';
 export * from './skills.js';
 export * from './subagents.js';

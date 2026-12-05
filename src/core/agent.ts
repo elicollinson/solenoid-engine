@@ -83,6 +83,8 @@ export const DEFAULT_MAX_TURNS = 25;
 export const LAST_TURN_NOTICE =
   'This is your last turn and no tools are available. Answer now from what you already have, and say plainly what you could not finish.';
 const SUBMIT_RESULT_TOOL_NAME = 'submit_result';
+/** What a structured run is told once, after its input. */
+const SUBMIT_INSTRUCTION = `When the task is complete, call ${SUBMIT_RESULT_TOOL_NAME} with the final result.`;
 /** What the model is told after a display tool's content reached the person. */
 const DISPLAY_NOTICE = 'Shown to the person in the chat.';
 /** What the model is told when it asks to show exactly what it already showed. */
@@ -205,6 +207,11 @@ export interface RunOptions {
   shouldTrace?: TraceFilter;
   /** Resume a crash-interrupted assistant tool step from a saved interrupt checkpoint. */
   resumeStep?: ResumeStepOptions;
+  /**
+   * With a schema: how many results that fail it are sent back for repair
+   * before the run fails. Unlimited by default, so only `maxTurns` bounds it.
+   */
+  schemaRepairs?: number;
 }
 
 export interface RunResult<T = string> {
@@ -247,6 +254,9 @@ interface Attempt {
   turnContext?: string;
   turnContextUserIndex: number;
   schema?: z.ZodType;
+  /** Results that failed the schema so far, and how many may. */
+  schemaRejections: number;
+  schemaRepairs?: number;
   /** Set once a write tool has run. A committed attempt is never replayed. */
   committed: boolean;
   /** The tools of the current turn: the agent's own plus any the transcript unlocked. */
@@ -466,6 +476,8 @@ export class Agent {
               turnContext: resolvedTurnContext,
               turnContextUserIndex,
               schema: options.schema,
+              schemaRejections: 0,
+              schemaRepairs: options.schemaRepairs,
               committed: Boolean(options.resumeStep?.committed),
               tools: this.tools,
               messages: working,
@@ -525,11 +537,12 @@ export class Agent {
     const { schema } = attempt;
     if (!schema) return this.loop(messages, attempt);
 
-    if (!attempt.resumeStep) {
-      messages.push({
-        role: 'system',
-        content: `When the task is complete, call ${SUBMIT_RESULT_TOOL_NAME} with the final result.`,
-      });
+    // Said once per conversation: a turn carried on from a checkpoint already holds it.
+    if (
+      !attempt.resumeStep &&
+      !messages.some((m) => m.role === 'system' && m.content === SUBMIT_INSTRUCTION)
+    ) {
+      messages.push({ role: 'system', content: SUBMIT_INSTRUCTION });
     }
     const validation = validateStructured(await this.loop(messages, attempt), schema);
     if (!validation.ok) {
@@ -750,10 +763,9 @@ export class Agent {
             }
             const parsed = schema.safeParse(call.arguments);
             if (!parsed.success) {
-              results[i] = {
-                ok: true,
-                output: `Result rejected: ${z.prettifyError(parsed.error)}`,
-              };
+              const problem = z.prettifyError(parsed.error);
+              rejectResult(attempt, problem);
+              results[i] = { ok: true, output: `Result rejected: ${problem}` };
               continue;
             }
             const submitted = JSON.stringify(parsed.data);
@@ -835,6 +847,7 @@ export class Agent {
         // submit_result. Accept that when it validates; repair it when not.
         const validation = validateStructured(content, schema);
         if (validation.ok) return extractJson(content);
+        rejectResult(attempt, validation.error);
         messages.push({
           role: 'user',
           content: `The candidate did not match the required schema: ${validation.error}. Continue working, then call ${SUBMIT_RESULT_TOOL_NAME}.`,
@@ -1067,6 +1080,7 @@ export class Agent {
             Promise.resolve(
               tool.execute(tool.kind === 'display' ? withoutDone(args) : args, {
                 signal: attempt.signal,
+                toolCallId: id,
                 offered: attempt.tools,
                 messages: attempt.messages,
                 commit: () => {
@@ -1249,6 +1263,16 @@ function withEphemeralTurnContext(
     content: target.content ? `${target.content}\n\n${context}` : context,
   };
   return messages.map((m, i) => (i === userIndex ? updated : m));
+}
+
+/** Count a result that failed its schema; past the allowed repairs the run fails. */
+function rejectResult(attempt: Attempt, problem: string): void {
+  attempt.schemaRejections++;
+  if (attempt.schemaRepairs !== undefined && attempt.schemaRejections > attempt.schemaRepairs) {
+    throw new AgentRunError(
+      `The result failed its schema ${attempt.schemaRejections} times; the last problem was: ${problem}`
+    );
+  }
 }
 
 function toCompletedResult(

@@ -6,6 +6,7 @@ import { McpManager } from '../mcp/index.js';
 import { type CheckpointStore, type SessionSummary } from './checkpoints.js';
 import { type PermissionRules } from './permissions.js';
 import { type AgentProfile } from './profile.js';
+import { type ReferenceRegistry } from './references.js';
 import { Session } from './session.js';
 export interface ResumedSession {
     session: Session;
@@ -34,6 +35,19 @@ export interface CreateHarnessOptions {
     shouldTrace?: TraceFilter;
     /** Optional settings file path for diagnostic logs only. */
     settingsPath?: string;
+    /**
+     * The app's resolvers (./references.ts). A session whose opening message
+     * was composed from references is saved without their content; resuming
+     * it resolves them again through this.
+     */
+    references?: ReferenceRegistry;
+}
+/** Where a new session sits among the saved ones. */
+export interface CreateSessionOptions {
+    /** The session's id, for a host that keeps its own record of it. A fresh UUID by default. */
+    threadId?: string;
+    /** The session this one belongs to: saved under it, and left out of the top-level list. */
+    parentId?: string;
 }
 export interface Harness {
     settings: AppSettings;
@@ -49,7 +63,7 @@ export interface Harness {
      * tools and can start child sessions, which never can themselves; each
      * child that finishes starts a turn with its result (Session.onAutoTurn).
      */
-    createSession(profile?: AgentProfile): Session;
+    createSession(profile?: AgentProfile, options?: CreateSessionOptions): Session;
     /**
      * One prompt in, one object matching `schema` out, from an agent of
      * `profile` (the default profile when omitted). No conversation is kept,

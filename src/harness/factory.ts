@@ -54,6 +54,12 @@ import {
   SUMMARIZER_PROMPT,
   withToday,
 } from './prompt.js';
+import {
+  type ReferenceRegistry,
+  dehydrateMessages,
+  hydrateMessages,
+  needsHydration,
+} from './references.js';
 import { Session, type SessionCheckpointer, declineUnattended, encodeTurn } from './session.js';
 import { SubagentManager } from './subagents.js';
 
@@ -201,6 +207,20 @@ export interface CreateHarnessOptions {
   shouldTrace?: TraceFilter;
   /** Optional settings file path for diagnostic logs only. */
   settingsPath?: string;
+  /**
+   * The app's resolvers (./references.ts). A session whose opening message
+   * was composed from references is saved without their content; resuming
+   * it resolves them again through this.
+   */
+  references?: ReferenceRegistry;
+}
+
+/** Where a new session sits among the saved ones. */
+export interface CreateSessionOptions {
+  /** The session's id, for a host that keeps its own record of it. A fresh UUID by default. */
+  threadId?: string;
+  /** The session this one belongs to: saved under it, and left out of the top-level list. */
+  parentId?: string;
 }
 
 export interface Harness {
@@ -217,7 +237,7 @@ export interface Harness {
    * tools and can start child sessions, which never can themselves; each
    * child that finishes starts a turn with its result (Session.onAutoTurn).
    */
-  createSession(profile?: AgentProfile): Session;
+  createSession(profile?: AgentProfile, options?: CreateSessionOptions): Session;
   /**
    * One prompt in, one object matching `schema` out, from an agent of
    * `profile` (the default profile when omitted). No conversation is kept,
@@ -328,6 +348,8 @@ export async function createHarness(
           save: (cp) =>
             checkpoints.save({
               ...cp,
+              // A reference is saved, never what it resolved to.
+              transcript: dehydrateMessages(cp.transcript),
               sessionId,
               ...(parentId ? { parentId } : {}),
               device: settings.device,
@@ -372,11 +394,12 @@ export async function createHarness(
       thread: readonly Message[];
       pending?: PendingCheckpointState;
       committed?: boolean;
-    }
+    },
+    placement: CreateSessionOptions = {}
   ): Session => {
-    const threadId = restored?.threadId ?? crypto.randomUUID();
+    const threadId = restored?.threadId ?? placement.threadId ?? crypto.randomUUID();
     const { name, heldTools, toolGroups, agentTools, skillRuntime, prompt } = resolve(profile);
-    const policy = policyFor(profile);
+    const policy = profile.policy ?? policyFor(profile);
     const manager = profile.canSpawn
       ? new SubagentManager({
           tools: heldTools,
@@ -426,9 +449,10 @@ export async function createHarness(
       initialThread: restored?.thread,
       initialPending: restored?.pending,
       initialCommitted: restored?.committed,
-      checkpoint: checkpointerFor(threadId),
+      checkpoint: checkpointerFor(threadId, placement.parentId),
       approve: profile.approve,
       policy,
+      ...(profile.onInterrupt ? { onInterrupt: profile.onInterrupt } : {}),
       ...(profile.turnContext ? { turnContext: profile.turnContext } : {}),
       ...(skillRuntime ? { skillRuntime, toolGroups } : {}),
       background: manager,
@@ -441,7 +465,8 @@ export async function createHarness(
     return session;
   };
 
-  const createSession: Harness['createSession'] = (profile = {}) => openSession(profile);
+  const createSession: Harness['createSession'] = (profile = {}, placement = {}) =>
+    openSession(profile, undefined, placement);
 
   const resumeSession: Harness['resumeSession'] = async (sessionIdOrPrefix, profile = {}) => {
     if (!checkpoints) {
@@ -452,13 +477,20 @@ export async function createHarness(
     if (!loaded) {
       throw new Error(key ? `No saved session matching "${key}".` : 'No saved sessions to resume.');
     }
-    const session = openSession(profile, {
-      threadId: loaded.session.id,
-      transcript: loaded.checkpoint.transcript,
-      thread: loaded.checkpoint.thread,
-      pending: loaded.checkpoint.pending as PendingCheckpointState | undefined,
-      committed: loaded.checkpoint.committed,
-    });
+    const transcript = needsHydration(loaded.checkpoint.transcript)
+      ? await hydrateMessages(loaded.checkpoint.transcript, options.references)
+      : loaded.checkpoint.transcript;
+    const session = openSession(
+      profile,
+      {
+        threadId: loaded.session.id,
+        transcript,
+        thread: loaded.checkpoint.thread,
+        pending: loaded.checkpoint.pending as PendingCheckpointState | undefined,
+        committed: loaded.checkpoint.committed,
+      },
+      loaded.session.parentId ? { parentId: loaded.session.parentId } : {}
+    );
     return {
       session,
       summary: loaded.session,
