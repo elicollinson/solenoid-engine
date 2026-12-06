@@ -497,16 +497,23 @@ export function formatSkillInvocationContext(
   ].join('\n\n');
 }
 
-/** Which skills have already been opened via `open_skill` or `/<name>` in `messages`. */
+/**
+ * Which skills have already been opened via `open_skill` or `/<name>` in `messages`.
+ *
+ * `slash: false` leaves out the `/<name>` lines. A skill opened that way has
+ * its tools for the rest of the conversation, but its instructions went with
+ * the one turn and are not in the transcript.
+ */
 function openedSkillNames(
   messages: readonly ChatMessage[],
-  runtime: SkillCatalogRuntime
+  runtime: SkillCatalogRuntime,
+  { slash = true }: { slash?: boolean } = {}
 ): string[] {
   const answered = new Set(messages.map((m) => m.toolCallId));
   const seen = new Set<string>();
 
   for (const msg of messages) {
-    if (msg.role === 'user' && typeof msg.content === 'string') {
+    if (slash && msg.role === 'user' && typeof msg.content === 'string') {
       const parsed = extractSlashCommand(msg.content);
       if (parsed) {
         const skill = runtime.getSync(parsed.name);
@@ -580,8 +587,12 @@ export function skillOpener(
         return `Unknown or disabled skill "${rawName}". Available skills: ${namesList}.`;
       }
 
-      // Check whether this exact skill was already opened earlier in the transcript.
-      const alreadyOpened = openedSkillNames(messages, runtime).includes(skill.name);
+      // Whether the transcript already holds these instructions. A `/<name>`
+      // line does not: answering "already loaded" to it would leave the model
+      // on a later turn with the skill's tools and none of its instructions.
+      const alreadyOpened = openedSkillNames(messages, runtime, { slash: false }).includes(
+        skill.name
+      );
       const pairedGroups = allowedGroupsForSkill(skill, groupsByName);
       if (alreadyOpened) {
         const toolSummary = pairedGroups.length

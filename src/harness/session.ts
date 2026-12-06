@@ -447,6 +447,25 @@ export class Session {
     return control;
   }
 
+  /**
+   * The context a turn's model calls carry: the profile's own, and the
+   * instructions of the skill the person invoked with `/<skill-name>` when
+   * `opening` is such a line.
+   */
+  private async turnContextFor(
+    opening: string | undefined
+  ): Promise<(() => string | undefined) | undefined> {
+    const base = this.options.turnContext;
+    const invoked = opening ? await this.options.skillRuntime?.resolveSlash(opening) : null;
+    if (!invoked) return base;
+    const groupsByName = new Map((this.options.toolGroups ?? []).map((g) => [g.name, g]));
+    const pairedGroups = (invoked.skill.toolGroups ?? [])
+      .map((name) => groupsByName.get(name))
+      .filter((g): g is ToolGroup => Boolean(g));
+    const skillContext = formatSkillInvocationContext(invoked.skill, invoked.args, pairedGroups);
+    return () => [base?.(), skillContext].filter(Boolean).join('\n\n');
+  }
+
   private async turn(
     text: string,
     role: OpeningRole,
@@ -477,21 +496,7 @@ export class Session {
     // Resolve explicit `/<skill-name> [args]` slash invocations for user turns.
     // Instructions flow through ephemeral `turnContext` so static system prompts
     // stay KV-cache immutable and the saved transcript keeps the user's raw line.
-    let skillTurnContext: string | undefined;
-    if (role === 'user' && this.options.skillRuntime) {
-      const invoked = await this.options.skillRuntime.resolveSlash(text);
-      if (invoked) {
-        const groupsByName = new Map((this.options.toolGroups ?? []).map((g) => [g.name, g]));
-        const pairedGroups = (invoked.skill.toolGroups ?? [])
-          .map((name) => groupsByName.get(name))
-          .filter((g): g is ToolGroup => Boolean(g));
-        skillTurnContext = formatSkillInvocationContext(invoked.skill, invoked.args, pairedGroups);
-      }
-    }
-    const baseTurnContext = this.options.turnContext;
-    const composedTurnContext = skillTurnContext
-      ? () => [baseTurnContext?.(), skillTurnContext].filter(Boolean).join('\n\n')
-      : baseTurnContext;
+    const composedTurnContext = await this.turnContextFor(role === 'user' ? text : undefined);
     // The agent copies its input, so the sent message is found by its text.
     const kept = (messages: readonly ChatMessage[]) => {
       const at = messages.findLastIndex((m) => m.role === 'user' && m.content === sent.content);
@@ -809,6 +814,14 @@ export class Session {
       this.transcript = transcript;
     }
     let lastCommittedTranscript: ChatMessage[] | undefined;
+    // A turn that paused on an approval is still the turn the person opened
+    // with `/<skill-name>`, so it continues with that skill's instructions.
+    const opener = this.transcript.findLast((m) => m.role === 'user');
+    const resumedTurnContext = await this.turnContextFor(
+      opener?.origin === 'operator' && typeof opener.content === 'string'
+        ? opener.content
+        : undefined
+    );
 
     this.restoredPending = undefined;
     this.restoredCommitted = false;
@@ -857,7 +870,7 @@ export class Session {
         signal: control.signal,
         onEvent: (event) => encoder.handle(event),
         approve: this.options.policy?.(ask) ?? ask,
-        turnContext: this.options.turnContext,
+        ...(resumedTurnContext ? { turnContext: resumedTurnContext } : {}),
         onToolSettled: this.options.onToolSettled,
         onStepCheckpoint,
         ...(resumeStep ? { resumeStep } : {}),

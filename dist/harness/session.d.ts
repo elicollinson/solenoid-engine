@@ -251,6 +251,12 @@ export declare class Session {
     requestSuspend(): void;
     /** The turn's own signal, following the caller's, so the session can end the turn itself. */
     private openControl;
+    /**
+     * The context a turn's model calls carry: the profile's own, and the
+     * instructions of the skill the person invoked with `/<skill-name>` when
+     * `opening` is such a line.
+     */
+    private turnContextFor;
     private turn;
     private saveCheckpoint;
     /** Pending interrupts: both live active interrupts and any restored from a durable checkpoint. */
