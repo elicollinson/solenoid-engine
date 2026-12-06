@@ -7,7 +7,9 @@ import { HEADLESS_PARENT_GUIDE, HEADLESS_ROLE } from '../prompt.js';
  * rest it is woken with a summary: per batch, how many ended how, a tally of
  * each enum field of their answers, and two lists it can queue more work on:
  * the results (one `subagent_output` reference per finished child) and the
- * failed (the original inputs of those that did not finish).
+ * failed (the original inputs of those that did not finish). Those that did
+ * not finish are also named, each by its key and its error, so the parent's
+ * account can say which they were.
  */
 import {
   type ListItem,
@@ -108,9 +110,30 @@ export function countsLine(counts: Partial<Record<RunState, number>>): string {
   );
 }
 
+/** How many failed runs a report names; the rest are counted. */
+export const FAILED_RUNS_NAMED = 10;
+/** How much of a failed run's error a report carries. */
+export const FAILED_ERROR_CHARS = 300;
+
+/** A child that did not finish, as its parent is told of it: never its input or its answer. */
+export interface FailedRun {
+  key: string;
+  error: string;
+}
+
 export interface BatchReport extends BatchStatus {
   results?: ListReference;
   failed?: ListReference;
+  /** The first FAILED_RUNS_NAMED of the runs that did not finish, oldest first. */
+  failedRuns?: FailedRun[];
+  /** How many more did not finish than `failedRuns` names. */
+  failedRunsMore?: number;
+}
+
+/** An error on one line, cut to FAILED_ERROR_CHARS. */
+function shortError(error: string | undefined): string {
+  const line = (error ?? '').replace(/\s+/g, ' ').trim() || 'no error recorded';
+  return line.length > FAILED_ERROR_CHARS ? `${line.slice(0, FAILED_ERROR_CHARS - 1)}…` : line;
 }
 
 /**
@@ -135,6 +158,9 @@ export async function reportBatches(
       ref: { kind: SUBAGENT_OUTPUT_KIND, id: run.id },
     }));
     const retry: ListItem[] = failed.flatMap((run) => run.items);
+    const named: FailedRun[] = failed
+      .slice(0, FAILED_RUNS_NAMED)
+      .map((run) => ({ key: run.key, error: shortError(run.error) }));
     reports.push({
       ...status,
       ...(results.length
@@ -143,6 +169,8 @@ export async function reportBatches(
       ...(retry.length
         ? { failed: await lists.create({ items: retry, rootId, private: isPrivate }) }
         : {}),
+      ...(named.length ? { failedRuns: named } : {}),
+      ...(failed.length > named.length ? { failedRunsMore: failed.length - named.length } : {}),
     });
   }
   return reports;
@@ -161,6 +189,11 @@ export function formatReport(reports: readonly BatchReport[]): string {
       }
       if (report.results) lines.push(`  results: ${JSON.stringify(report.results)}`);
       if (report.failed) lines.push(`  failed: ${JSON.stringify(report.failed)}`);
+      if (report.failedRuns?.length) {
+        lines.push('  failed runs:');
+        for (const run of report.failedRuns) lines.push(`    ${run.key} → ${run.error}`);
+        if (report.failedRunsMore) lines.push(`    and ${report.failedRunsMore} more`);
+      }
       return lines.join('\n');
     })
     .join('\n\n');
@@ -169,7 +202,7 @@ export function formatReport(reports: readonly BatchReport[]): string {
 const WAKE_HEAD =
   'Your subagents have finished. This message is from the workflow runner, not from a person.';
 const WAKE_TAIL =
-  'Each results list holds the answers of the subagents that finished, and each failed list holds the original inputs of those that did not. If your instructions call for another pass (a reducer over the results, a retry of the failed), queue it now with subagents_queue. Otherwise end with a short account of what was done and what was not.';
+  'Each results list holds the answers of the subagents that finished, and each failed list holds the original inputs of those that did not. Failed runs are named by key with the error each ended on. If your instructions call for another pass (a reducer over the results, a retry of the failed), queue it now with subagents_queue. Otherwise end with a short account of what was done and what was not, naming the runs that failed.';
 const CONTINUE_TAIL =
   'Subagents that were held have been released and will finish on their own. Carry on with what is left of your task; do not queue work that is already queued.';
 

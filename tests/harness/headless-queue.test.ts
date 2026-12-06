@@ -9,7 +9,16 @@
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { type ChatMessage, ProviderStalledError } from '../../src/core/index.js';
-import { RunStateError, isProviderOutage } from '../../src/harness/index.js';
+import {
+  FAILED_ERROR_CHARS,
+  FAILED_RUNS_NAMED,
+  type HeadlessRun,
+  InMemoryListStore,
+  RunStateError,
+  isProviderOutage,
+  reportBatches,
+  wakeMessage,
+} from '../../src/harness/index.js';
 import {
   type World,
   childHandler,
@@ -221,6 +230,9 @@ describe('permission at run time', () => {
       .messages.at(-1)!;
     expect(woken.content).toContain('failed 3');
     expect(woken.content).toMatch(/failed: \{"kind":"list","id":"list-\d+","count":3\}/);
+    expect(woken.content).toContain(
+      '  failed runs:\n    n1 → not approved\n    n2 → not approved\n    n3 → not approved'
+    );
     expect(w.store.get(run.id)!.state).toBe('done');
   });
 
@@ -981,5 +993,87 @@ describe('private content', () => {
       resolved: 1,
     });
     expect(w.around.find((a) => a.run === open!.id)).toMatchObject({ private: false, resolved: 1 });
+  });
+});
+
+describe('what a parent is told of the runs that failed', () => {
+  const child = (key: string, state: HeadlessRun['state'], error?: string): HeadlessRun => ({
+    id: `run-${key}`,
+    role: 'child',
+    rootId: 'root',
+    scope: 'sweep',
+    batchId: 'b1',
+    skill: 'ingest',
+    skillRevision: 1,
+    key,
+    params: {},
+    items: [{ key, ref: { kind: 'note', id: key } }],
+    state,
+    attempts: state === 'done' ? 0 : 1,
+    ...(state === 'done' ? { output: { outcome: 'saved', secret: `answer of ${key}` } } : {}),
+    ...(error ? { error } : {}),
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  });
+  const skills = { get: () => undefined };
+  const report = async (children: HeadlessRun[]) =>
+    reportBatches(children, skills, new InMemoryListStore(), 'root');
+
+  test('nothing is said of failures when none failed', async () => {
+    const reports = await report([child('n1', 'done'), child('n2', 'done')]);
+    expect(reports[0]!.failedRuns).toBeUndefined();
+    expect(reports[0]!.failedRunsMore).toBeUndefined();
+    expect(wakeMessage(reports)).not.toContain('failed runs:');
+  });
+
+  test('each failed run is named by its key and its error, and by nothing else', async () => {
+    const reports = await report([
+      child('n1', 'done'),
+      child('n2', 'failed', 'the model answered nonsense'),
+      child('n3', 'dead', 'Ran out of steps (6)\n  before finishing'),
+      child('n4', 'failed'),
+      child('n5', 'cancelled', 'stopped by a person'),
+    ]);
+    expect(reports[0]!.failedRuns).toEqual([
+      { key: 'n2', error: 'the model answered nonsense' },
+      { key: 'n3', error: 'Ran out of steps (6) before finishing' },
+      { key: 'n4', error: 'no error recorded' },
+    ]);
+    expect(reports[0]!.failedRunsMore).toBeUndefined();
+    const text = wakeMessage(reports);
+    expect(text).toContain(
+      [
+        '  failed runs:',
+        '    n2 → the model answered nonsense',
+        '    n3 → Ran out of steps (6) before finishing',
+        '    n4 → no error recorded',
+      ].join('\n')
+    );
+    expect(text).not.toContain(' more\n');
+    // Still no child content: neither an answer nor an input.
+    expect(text).not.toContain('answer of');
+    expect(text).not.toContain('"kind":"note"');
+  });
+
+  test('past the cap the rest are counted, not named', async () => {
+    const failed = Array.from({ length: FAILED_RUNS_NAMED + 3 }, (_, i) =>
+      child(`n${i + 1}`, 'failed', `error ${i + 1}`)
+    );
+    const reports = await report(failed);
+    expect(reports[0]!.failedRuns).toHaveLength(FAILED_RUNS_NAMED);
+    expect(reports[0]!.failedRunsMore).toBe(3);
+    const text = wakeMessage(reports);
+    expect(text).toContain(
+      `    n${FAILED_RUNS_NAMED} → error ${FAILED_RUNS_NAMED}\n    and 3 more`
+    );
+    expect(text).not.toContain(`n${FAILED_RUNS_NAMED + 1} →`);
+  });
+
+  test('a long error is cut short', async () => {
+    const reports = await report([child('n1', 'failed', 'x'.repeat(FAILED_ERROR_CHARS * 2))]);
+    const error = reports[0]!.failedRuns![0]!.error;
+    expect(error).toHaveLength(FAILED_ERROR_CHARS);
+    expect(error).toBe(`${'x'.repeat(FAILED_ERROR_CHARS - 1)}…`);
+    expect(wakeMessage(reports)).toContain(`    n1 → ${error}\n`);
   });
 });
