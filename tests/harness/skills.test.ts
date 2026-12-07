@@ -15,6 +15,8 @@ import {
   InMemorySkillStore,
   OPEN_SKILL,
   OPEN_TOOL_GROUP,
+  SqliteCheckpointStore,
+  approvalAnswer,
   createHarness,
   defineProfile,
   defineSkill,
@@ -236,6 +238,94 @@ describe('skills: direct /<skill-name> slash invocation & live SkillStore', () =
       expect(out3).toBe('Here is your 5-day dinner plan.');
       const turn3User = provider.calls[3]?.at(-1);
       expect(turn3User?.content).toContain('Build a 5-day dinner plan with a grocery list.');
+    } finally {
+      await harness.close();
+    }
+  });
+});
+
+describe('skills: a slash invocation past its first model call', () => {
+  const planner = () =>
+    defineSkill({
+      name: 'plan-week',
+      description: 'Plan the week.',
+      instructions: 'Ask two questions before saving anything.',
+      toolGroups: ['notes'],
+    });
+  const notes = () =>
+    defineToolGroup({
+      name: 'notes',
+      summary: 'Notes.',
+      briefing: 'Keep notes short.',
+      tools: [writeTool('notes_save')],
+    });
+
+  test('a turn resumed from its checkpoint keeps the skill instructions', async () => {
+    const provider = new ScriptedProvider('omlx', [
+      call('notes_save', {}, 'save-1'),
+      say('Saved. What is the second thing?'),
+    ]);
+    const settings = AppSettingsSchema.parse({
+      routes: [{ provider: 'omlx', model: 'test-model' }],
+      screening: { enabled: false },
+      mcp_servers: {},
+    });
+    const harness = await createHarness(settings, {
+      routes: [{ client: provider, model: 'test-model' }],
+      baseTools: [],
+      screener: null,
+      checkpointStore: new SqliteCheckpointStore(':memory:'),
+    });
+    const profile = defineProfile({
+      name: 'chat',
+      systemPrompt: 'Static system prompt.',
+      toolGroups: [notes()],
+      skills: [planner()],
+      onInterrupt: () => 'suspend',
+    });
+    try {
+      const first = harness.createSession(profile);
+      await first.send('/plan-week', { onEvent: () => {} }).catch(() => {});
+      first.close();
+
+      const { session } = await harness.resumeSession(first.threadId, profile);
+      const interruptId = session.pendingInterrupts[0]!.interruptId;
+      await session.continueFromInterrupt([approvalAnswer(interruptId, 'allow')], {
+        onEvent: () => {},
+      });
+
+      const resumedUser = provider.calls[1]!.find((m) => m.role === 'user');
+      expect(resumedUser?.content).toContain('Ask two questions before saving anything.');
+      expect(session.transcriptMessages.find((m) => m.role === 'user')?.content).toBe('/plan-week');
+    } finally {
+      await harness.close();
+    }
+  });
+
+  test('open_skill on a later turn returns the instructions, once', async () => {
+    const provider = new ScriptedProvider('omlx', [
+      say('First question?'),
+      call(OPEN_SKILL, { skill: 'plan-week' }, 'open-1'),
+      call(OPEN_SKILL, { skill: 'plan-week' }, 'open-2'),
+      say('Second question?'),
+    ]);
+    const harness = await makeHarness(provider);
+    try {
+      const session = harness.createSession(
+        defineProfile({
+          name: 'chat',
+          systemPrompt: 'Static system prompt.',
+          toolGroups: [notes()],
+          skills: [planner()],
+        })
+      );
+      await session.send('/plan-week', { onEvent: () => {} });
+      await session.send('Mondays.', { onEvent: () => {} });
+
+      const results = session.transcriptMessages.filter((m) => m.role === 'tool');
+      expect(results[0]?.content).toContain('Ask two questions before saving anything.');
+      expect(results[1]?.content).toContain('already loaded');
+      expect(results[1]?.content).not.toContain('Ask two questions');
     } finally {
       await harness.close();
     }
