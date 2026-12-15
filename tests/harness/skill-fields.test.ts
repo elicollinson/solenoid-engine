@@ -93,6 +93,40 @@ describe('output', () => {
   });
 });
 
+describe('names an object already has', () => {
+  // Valid field names that a plain object answers for itself (Object.prototype).
+  const odd: Skill = {
+    ...base,
+    inputs: [
+      { name: 'constructor', label: 'C', kind: 'text', default: 'plain' },
+      { name: 'toString', label: 'T', kind: 'number', default: 3 },
+      { name: 'valueOf', label: 'V', kind: 'boolean' },
+    ],
+    output: [{ name: 'outcome', kind: 'enum', values: ['constructor', 'toString', '__proto__'] }],
+  };
+
+  test('are parameters like any other: a missing one falls to its default', () => {
+    expect(parseSkillParams(odd, {})).toEqual({
+      ok: true,
+      params: { constructor: 'plain', toString: 3 },
+    });
+  });
+
+  test('are enum values like any other: counted from nothing', () => {
+    const tally = tallyOutputs(odd, [
+      { outcome: 'constructor' },
+      { outcome: 'toString' },
+      { outcome: 'toString' },
+      { outcome: '__proto__' },
+    ]);
+    expect(Object.entries(tally.outcome!)).toEqual([
+      ['constructor', 1],
+      ['toString', 2],
+      ['__proto__', 1],
+    ]);
+  });
+});
+
 describe('a declaration that is not sound', () => {
   test('is refused when it is defined, with every problem named', () => {
     expect(skillDefinitionProblems(skill)).toEqual([]);
