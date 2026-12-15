@@ -83,7 +83,10 @@ export class OpenAICompatibleProvider {
                 }
                 else {
                     calls.set(part.index, {
-                        id: part.id ?? `call_${part.index}`,
+                        // Ids are keys across a whole conversation (results in the AG-UI
+                        // thread, idempotent writes), so one the server left out is made
+                        // unique, not just unique within this answer.
+                        id: part.id || `call_${part.index}_${crypto.randomUUID().slice(0, 8)}`,
                         name: part.function?.name ?? '',
                         arguments: part.function?.arguments ?? '',
                     });
