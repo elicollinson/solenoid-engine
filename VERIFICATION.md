@@ -49,18 +49,42 @@ What it does **not** say: that the tools *inside* a granted group are grantable.
 
 Two tests tie the proof to the rest of the code: `tests/harness/attenuation.test.ts` runs `grantChildTools` against the pre-move inline code on 2000 random parents and requests (tools, groups and refusal wording all equal), and `tests/harness/subagent-attenuation.test.ts` checks that the tools `SubagentManager` builds are exactly the names the proof withholds.
 
+### Headless run lifecycle: `src/harness/headless/queue.ts`
+
+Model: `verification/dafny/models/standalone/runLifecycle.dfy` (23 obligations). `SubagentQueue` is async and works through a store, so LemmaScript cannot take it; this is a **model**, transcribed by hand.
+
+**The transition table.** Every change of state the queue makes goes through `move(run, from, patch)`, a compare-and-set on the run's state, or the store's `claim`. The model's `Step` lists them by role, one line per call site. Proved from it:
+
+| Result | Says |
+|---|---|
+| `TerminalIsFinal`, `RestIsForever` | A run that is done, failed, cancelled or dead never moves again; a child at rest is never live again. |
+| `SleepingOnlyWakes` | Only a parent sleeps, only from running, and a sleeping parent can only be woken (to queued) or cancelled. |
+| `ParentNeverFails` | A parent is never failed or dead: a failed turn stops it, to be continued. |
+| `DeadOnlyAtTheLimit` | A child is dead only once its counted failures reach `maxAttempts`; an uncounted failure (a worker restart, a skill edited mid-batch) never adds an attempt. |
+
+The table is tied to the code by test: the store every queue test runs on (`tests/helpers/headless.ts`) throws on any change of state the table does not allow, and on any unchecked update (`from` omitted) that sets a state. The 54 queue and idempotency tests make 21 distinct changes; all are in the table. Removing a row the code uses fails tests.
+
+**Waking a sleeping parent.** A parent whose turn ends while its children still work goes to sleep; each child that comes to rest runs `childRested`, which reads the parent, lists its children, and wakes it if none is live. The model runs this as two processes, the worker and a command-only process, whose store operations interleave in any order (more orders than the code allows, since `exclusive` serializes a process's own changes). It also models crashes and the worker's `recover()`.
+
+| Result | Says |
+|---|---|
+| `InvStep` | A parent asleep with no live child always has a wake-up on its way: a pending `childRested`, or the worker's `recover()` after a crash. This holds for every step except a crash of the command process. |
+| `AsleepWithNoneLiveIsStable`, `PendingWakeGoesThrough` | While it stays so, nothing undoes it, and no step of a pending `childRested` drops it: a pending wake-up wakes the parent. |
+| mutations | Each wake-up the code makes is needed. Leave out `turn_ended`'s own `childRested` after sleeping, `recover()`'s pass over sleeping parents, or the `childRested` after a child rests, and `InvStep` fails. |
+| `CommandCrashCanLoseTheWake`, `StaleWakeCanWakeTooEarly` | The two ways it can go wrong; see "Findings". |
+
 ## What is trusted
 
 1. **Externs.** The proofs treat `text` (`JSON.stringify(value) ?? 'null'`) in `checkpointLog.ts`, and `offerable` and `keyList` in `attenuation.ts`, as opaque functions. They do not depend on what these return: `text` is only compared with itself, and the other two only word a refusal (the differential test checks that wording).
 2. **`grantChildTools`'s cast.** The proved function, `grant`, works on the `Grantable` shape; `grantChildTools` casts its result back to the caller's own tool and group types. That is sound because `grant` only returns objects it was given (proved: "tools from the parent", "groups"), and a test checks the identity.
-3. **Models are transcriptions.** `foldBackwards` and `CheckpointFolds`/`SqliteCheckpointStore.saveSync` are modelled by hand. A change to that code needs the model checked again.
+3. **Models are transcriptions.** `foldBackwards`, `CheckpointFolds`/`SqliteCheckpointStore.saveSync`, and the run lifecycle are modelled by hand. For the lifecycle the store is taken to be linearizable: each `get`, `list` and `update` is one atomic step, as `InMemoryQueueStore` is and a database transaction per call would be. A change to that code needs the model checked again.
 4. **The toolchain.** LemmaScript is a tech preview. It is pinned to commit `6410615` with `verification/lemmascript.patch` applied. Dafny 4.11.0 and Z3 4.12.1 are also trusted.
 
 Sanity checks: `lemma Vacuity() ensures false` does not verify against these files. A concrete log folds backwards to the expected list, and a wrong expected list is refused. In `attenuation.dfy`, four mutations of the translated code (dropping the grantable check, the read-only filter, the empty-group refusal, or the de-duplication) each fail to verify.
 
 ## Not verified yet
 
-Planned, in order: the headless run lifecycle (`headless/queue.ts`), idempotency keys (`headless/idempotency.ts`), the AG-UI thread reducer, and skill parsing.
+Planned, in order: idempotency keys (`headless/idempotency.ts`), the AG-UI thread reducer, and skill parsing.
 
 ## Code changes made for verification
 
@@ -81,3 +105,7 @@ All behaviour-preserving. Lint, typecheck and tests pass.
 If that happens in another process sharing the same SQLite file (the default `~/.solenoid/checkpoints.db`), this process's next save is diffed against lists the rows no longer hold. The model's `ExternalRewriteCanBreakBase` shows such a state. In the common case the remote copy at the same seq has the same content, and the base is still right. It goes wrong only when the two differ at the same seq, as after a fork between devices. Likelihood: low. Status: open. A possible fix is to stamp the cache with something every rewrite changes (for example the last row's `created_at`), not the seq alone.
 
 **Groups are passed to a child unfiltered.** A child asked for tools by name never gets a subagent tool or the opener: `grant` refuses those names. Tools that reach it inside a group are not checked the same way. Depth one therefore also depends on no `ToolGroup` containing `spawn_subagent` and the like, or `open_tool_group`. Nothing in the engine builds such a group, but `ToolGroup` is a public interface and `defineToolGroup` does not check its tools, so an app could. Not a bug in the engine today; a cheap hardening is to apply `grantable` to group tools too (the proof would then cover depth one outright). Status: open, a suggestion.
+
+**A sleeping parent's wake-up is lost if `childRested` does not run to the end.** The wake-up is edge-triggered: only the `childRested` that follows a child coming to rest wakes the parent, and nothing looks again until the worker's next `recover()`, which runs only when it starts. So if that `childRested` throws (one failed store read is enough), or the process running it stops in between, the parent sleeps with every child done until the worker restarts. Reproduced against the real queue: with `store.list` failing once, the parent stayed `sleeping` with its child `done` across five more ticks; `recover()` then finished it. The model shows the same with `CommandCrashCanLoseTheWake`: a crash of the worker is covered by its `recover()`, but a crash of the command-only process (after `answer` or `cancelChildren` rested the last child) is covered by nothing. Likelihood: low; impact: a run that never finishes on its own. Status: open. A possible fix is a level-triggered pass in the worker's tick: wake any sleeping parent with no live child (what `recover()` already does at start).
+
+**A wake-up held up in one process can land after the parent has slept again.** `wake` moves the parent with `move(parent, [parent.state], ...)`: the compare-and-set checks the state alone. A `childRested` that saw the parent asleep with no child live, then waited (building the report reads the skills and creates lists), can be overtaken: another process wakes the parent, the worker runs it, it queues a new child and sleeps on it. The held-up wake still finds it `sleeping`, and wakes it with the new child live (ABA). Reproduced with two command-only queues over one store: the parent was moved to `queued` while a child was `running`, told "Your subagents have finished", and given the earlier batch's failure a second time. In that run it then slept again and finished correctly. A model that took the duplicate report at its word could retry the failed items twice. The model shows it as `StaleWakeCanWakeTooEarly`. Likelihood: low (it needs two wakers and a slow store); impact: a spurious parent turn on stale news. Status: open, needs a design choice. The compare-and-set needs to see more than the state, for example `updatedAt` or a sleep counter, which changes `QueueStore.update`'s contract.

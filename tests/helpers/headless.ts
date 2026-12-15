@@ -156,7 +156,7 @@ export async function world(
   const provider = new SkillProvider();
   const clock = { now: Date.parse('2026-11-30T12:00:00Z') };
   const now = () => new Date(clock.now);
-  const store = new InMemoryQueueStore(now);
+  const store = checkedTransitions(new InMemoryQueueStore(now));
   const lists = new InMemoryListStore();
   const scratch = new InMemoryScratchStore();
   const idempotency = new InMemoryIdempotencyStore();
@@ -310,6 +310,53 @@ export async function world(
       await harness.close();
     },
   };
+}
+
+/**
+ * Every change of state the queue may make, by role: the table of the
+ * Dafny model verification/dafny/models/runLifecycle.dfy (`Step`), whose
+ * proofs rest on it. A store from `world()` fails any test whose queue
+ * makes a change not listed here, so every queue test checks the table.
+ */
+const OPEN: readonly RunState[] = ['queued', 'running', 'sleeping', 'paused', 'stopped'];
+export function allowedStep(role: 'parent' | 'child', from: RunState, to: RunState): boolean {
+  const among = (xs: readonly RunState[], x: RunState) => xs.includes(x);
+  return (
+    (from === 'queued' && to === 'running') ||
+    (from === 'running' && among(['cancelled', 'stopped', 'paused', 'queued', 'done'], to)) ||
+    (role === 'parent' &&
+      from === 'running' &&
+      among(['stopped', 'sleeping', 'queued', 'done'], to)) ||
+    (role === 'child' &&
+      among(['running', 'paused', 'queued', 'stopped'], from) &&
+      among(['failed', 'dead'], to)) ||
+    (role === 'parent' && from === 'sleeping' && to === 'queued') ||
+    (among(OPEN, from) && to === 'cancelled') ||
+    (from === 'stopped' && to === 'queued') ||
+    (from === 'paused' && to === 'queued') ||
+    (role === 'child' && from === 'paused' && to === 'failed') ||
+    (from === 'running' && to === 'queued')
+  );
+}
+
+function checkedTransitions(store: InMemoryQueueStore): InMemoryQueueStore {
+  const update = store.update.bind(store);
+  store.update = (id, from, patch) => {
+    const before = store.get(id);
+    if (from === undefined && patch.state !== undefined) {
+      throw new Error(`An unchecked update moved ${id} to ${patch.state}`);
+    }
+    const moved = update(id, from, patch);
+    if (moved && before && patch.state !== undefined && patch.state !== before.state) {
+      if (!allowedStep(before.role, before.state, patch.state)) {
+        throw new Error(
+          `${before.role} ${id} moved ${before.state} -> ${patch.state}, which the lifecycle model does not allow`
+        );
+      }
+    }
+    return moved;
+  };
+  return store;
 }
 
 /** A promise and the means to settle it, for holding a model call open. */

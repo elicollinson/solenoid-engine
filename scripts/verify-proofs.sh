@@ -39,6 +39,12 @@ if [ $# -gt 0 ]; then
   for f in "$@"; do lsc check --backend=dafny "$f"; done
 else
   lsc check --backend=dafny
+  # Models of code LemmaScript cannot translate, with no source file of their own.
+  for m in verification/dafny/models/standalone/*.dfy; do
+    [ -e "$m" ] || continue
+    echo "Verifying model $m"
+    dafny verify "$m"
+  done
 fi
 
 if $ci && ! git diff --quiet -- verification; then
