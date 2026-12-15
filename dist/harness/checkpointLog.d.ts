@@ -39,11 +39,13 @@ export interface FoldedLists {
 export declare function asListDelta(stored: unknown): ListDelta;
 /** `list` after `delta`. A delta that keeps more than there is means a record is missing. */
 export declare function applyListDelta(list: readonly string[], delta: ListDelta): string[];
-/** The delta that turns `previous` into `next`, and `next` as JSON text. */
-export declare function diffList(previous: readonly string[], next: readonly unknown[]): {
+/** The delta that turns one list into another, and the other as JSON text. */
+export interface ListDiff {
     delta: ListDelta;
     folded: string[];
-};
+}
+/** The delta that turns `previous` into `next`, and `next` as JSON text. */
+export declare function diffList(previous: readonly string[], next: readonly unknown[]): ListDiff;
 /** Fold stored records, oldest first, into the lists as they stand after the last. */
 export declare function foldRecords(records: Iterable<{
     transcript: unknown;

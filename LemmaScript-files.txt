@@ -1,0 +1,2 @@
+src/harness/checkpointLog.ts
+src/mcp/manager.ts

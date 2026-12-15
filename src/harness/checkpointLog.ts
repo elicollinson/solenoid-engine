@@ -21,6 +21,7 @@
  * nothing, add all of it", so old rows need no rewrite.
  */
 
+//@ declare-type ListDelta { keep: number, add: unknown[] }
 /** One list's change: keep the first `keep` elements, then add `add`. */
 export interface ListDelta<T = unknown> {
   keep: number;
@@ -39,7 +40,11 @@ export interface FoldedLists {
   thread: string[];
 }
 
-const text = (value: unknown): string => JSON.stringify(value) ?? 'null';
+/** An element as its JSON text. */
+//@ extern
+function text(value: unknown): string {
+  return JSON.stringify(value) ?? 'null';
+}
 
 /** A stored list value as a delta. An array is a pre-log snapshot: keep nothing, add it all. */
 export function asListDelta(stored: unknown): ListDelta {
@@ -59,6 +64,8 @@ export function asListDelta(stored: unknown): ListDelta {
 
 /** `list` after `delta`. A delta that keeps more than there is means a record is missing. */
 export function applyListDelta(list: readonly string[], delta: ListDelta): string[] {
+  //@ verify
+  //@ requires 0 <= delta.keep && delta.keep <= list.length
   if (delta.keep > list.length) {
     throw new Error(
       `Checkpoint log is missing a record: a delta keeps ${delta.keep} of ${list.length} elements`
@@ -67,11 +74,15 @@ export function applyListDelta(list: readonly string[], delta: ListDelta): strin
   return [...list.slice(0, delta.keep), ...delta.add.map(text)];
 }
 
+/** The delta that turns one list into another, and the other as JSON text. */
+export interface ListDiff {
+  delta: ListDelta; //@ type ListDelta
+  folded: string[];
+}
+
 /** The delta that turns `previous` into `next`, and `next` as JSON text. */
-export function diffList(
-  previous: readonly string[],
-  next: readonly unknown[]
-): { delta: ListDelta; folded: string[] } {
+export function diffList(previous: readonly string[], next: readonly unknown[]): ListDiff {
+  //@ verify
   const folded = next.map(text);
   const limit = Math.min(previous.length, folded.length);
   let keep = 0;

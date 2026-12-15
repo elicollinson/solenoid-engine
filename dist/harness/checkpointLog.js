@@ -20,7 +20,11 @@
  * plain array is a snapshot from before this format and reads as "keep
  * nothing, add all of it", so old rows need no rewrite.
  */
-const text = (value) => JSON.stringify(value) ?? 'null';
+/** An element as its JSON text. */
+//@ extern
+function text(value) {
+    return JSON.stringify(value) ?? 'null';
+}
 /** A stored list value as a delta. An array is a pre-log snapshot: keep nothing, add it all. */
 export function asListDelta(stored) {
     if (Array.isArray(stored))
@@ -37,6 +41,8 @@ export function asListDelta(stored) {
 }
 /** `list` after `delta`. A delta that keeps more than there is means a record is missing. */
 export function applyListDelta(list, delta) {
+    //@ verify
+    //@ requires 0 <= delta.keep && delta.keep <= list.length
     if (delta.keep > list.length) {
         throw new Error(`Checkpoint log is missing a record: a delta keeps ${delta.keep} of ${list.length} elements`);
     }
@@ -44,6 +50,7 @@ export function applyListDelta(list, delta) {
 }
 /** The delta that turns `previous` into `next`, and `next` as JSON text. */
 export function diffList(previous, next) {
+    //@ verify
     const folded = next.map(text);
     const limit = Math.min(previous.length, folded.length);
     let keep = 0;

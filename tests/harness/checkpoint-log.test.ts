@@ -146,6 +146,37 @@ describe('reading a list from its end', () => {
     expect(backwards.map((m) => m.content)).toEqual(['d', 'whole', 'b', 'a']);
   });
 
+  // The property verification/dafny/models/foldBackwards.dfy proves of a hand
+  // transcription of foldBackwards, checked here against the real generator.
+  test('yields a full fold reversed, for any log of saves', () => {
+    let seed = 7;
+    const random = (n: number) => {
+      seed = (seed * 1103515245 + 12345) % 2 ** 31;
+      return seed % n;
+    };
+    for (let run = 0; run < 300; run++) {
+      const log: { keep: number; add: ChatMessage[] }[] = [];
+      let list: ChatMessage[] = [];
+      for (let step = random(12); step >= 0; step--) {
+        // An append, a rewrite of the last message, or a rollback, as saves make them.
+        const keep = random(list.length + 1);
+        const next = [...list.slice(0, keep)];
+        for (let i = random(4); i > 0; i--) next.push(user(`m${run}.${step}.${i}`));
+        const { delta } = diffList(
+          list.map((m) => JSON.stringify(m)),
+          next
+        );
+        log.push(delta as { keep: number; add: ChatMessage[] });
+        list = next;
+      }
+      const forwards = foldRecords(
+        log.map((r) => ({ transcript: r, thread: { keep: 0, add: [] } }))
+      );
+      const backwards = [...foldBackwards<ChatMessage>([...log].reverse())];
+      expect(backwards.map((m) => JSON.stringify(m))).toEqual([...forwards.transcript].reverse());
+    }
+  });
+
   test('reads no further back than it is asked to', () => {
     let read = 0;
     function* newestFirst() {

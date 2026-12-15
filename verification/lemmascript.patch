@@ -1,0 +1,25 @@
+diff --git a/tools/src/dafny-emit.ts b/tools/src/dafny-emit.ts
+index fd14465..a101345 100644
+--- a/tools/src/dafny-emit.ts
++++ b/tools/src/dafny-emit.ts
+@@ -601,6 +601,8 @@ function emitExpr(e: Expr): string {
+           return `(if ${args[0]} in ${obj} then Some(${obj}[${args[0]}]) else None)`;
+         }
+         if (e.method === "set") return `${obj}[${args[0]} := ${args[1]}]`;
++        // `rec[k] = v` on a Record desugars to `rec.with(k, v)` (extract.ts): a map update.
++        if (e.method === "with") return `${obj}[${args[0]} := ${args[1]}]`;
+         if (e.method === "has") return `(${args[0]} in ${obj})`;
+         if (e.method === "delete") {
+           // Minted comprehension binder: freshen so a user variable `k` in the
+diff --git a/tools/src/lean-emit.ts b/tools/src/lean-emit.ts
+index d53ca5c..c2525e2 100644
+--- a/tools/src/lean-emit.ts
++++ b/tools/src/lean-emit.ts
+@@ -384,6 +384,7 @@ function emitMethodCall(objTy: Ty, method: string, monadic: boolean, obj: string
+     if (method === "getDirect") return `${obj}.get! ${args[0]}`;
+     if (method === "has")       return `${obj}.contains ${args[0]}`;
+     if (method === "set")       return `${obj}.insert ${args[0]} ${args[1]}`;
++    if (method === "with")      return `${obj}.insert ${args[0]} ${args[1]}`;
+     if (method === "delete")    return `${obj}.erase ${args[0]}`;
+   }
+   // Set methods

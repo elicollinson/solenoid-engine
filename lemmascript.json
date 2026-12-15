@@ -1,0 +1,9 @@
+{
+  "proof-dir": "verification/dafny",
+  "proof-files": {
+    "src/harness/checkpointLog.ts": [
+      "verification/dafny/models/checkpointFoldCache.dfy",
+      "verification/dafny/models/foldBackwards.dfy"
+    ]
+  }
+}

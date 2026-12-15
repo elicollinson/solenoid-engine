@@ -15,6 +15,8 @@ bun install --frozen-lockfile
 bun run verify
 ```
 
+Formal proofs (Dafny, via LemmaScript) of the checkpoint log and other kernels: see [VERIFICATION.md](VERIFICATION.md) and `scripts/verify-proofs.sh`.
+
 ## Checkpoints are a log
 
 A checkpoint is stored as how the session's transcript and thread changed since the one before it (`{ keep, add }` per list), and a session is folded from its records on load. `CheckpointStore.save` still takes a snapshot and `load` still returns one, so `Session` does not know. A store uses `CheckpointFolds` to turn each snapshot into the delta it stores, and `foldRecords` to read a session back.

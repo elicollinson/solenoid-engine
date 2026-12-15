@@ -4,3 +4,9 @@ coverage/
 .env
 .DS_Store
 evals/runs/
+
+# LemmaScript
+.cache/
+.lemmascript/
+*.dfy.base
+*.dfy.merged

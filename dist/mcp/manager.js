@@ -23,6 +23,9 @@ const DEFAULT_IDLE_TTL_MS = 5 * 60_000;
  * - Otherwise returns `${serverName}_${toolName}`.
  */
 export function mcpToolName(serverName, toolName) {
+    //@ verify
+    //@ ensures (toolName.startsWith(serverName + "_") || toolName.startsWith(serverName + "-")) ==> \result === toolName
+    //@ ensures !(toolName.startsWith(serverName + "_") || toolName.startsWith(serverName + "-")) ==> \result === serverName + "_" + toolName
     if (toolName.startsWith(`${serverName}_`) || toolName.startsWith(`${serverName}-`)) {
         return toolName;
     }

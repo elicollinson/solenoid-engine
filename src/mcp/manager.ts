@@ -71,6 +71,9 @@ interface PoolEntry {
  * - Otherwise returns `${serverName}_${toolName}`.
  */
 export function mcpToolName(serverName: string, toolName: string): string {
+  //@ verify
+  //@ ensures (toolName.startsWith(serverName + "_") || toolName.startsWith(serverName + "-")) ==> \result === toolName
+  //@ ensures !(toolName.startsWith(serverName + "_") || toolName.startsWith(serverName + "-")) ==> \result === serverName + "_" + toolName
   if (toolName.startsWith(`${serverName}_`) || toolName.startsWith(`${serverName}-`)) {
     return toolName;
   }
