@@ -129,6 +129,7 @@ datatype Action =
   | ParentRests(to: RunState)      // the turn ended another way, or a person acted
   | Crash(p: Proc)                 // a process stops; what it had in hand is lost
   | Recover                        // the worker's recover(), before its loop starts
+  | Sweep                          // the worker's tick: wakeSleepers(), childRested for a sleeping parent
 
 function Remove(xs: seq<Notifier>, k: nat): seq<Notifier>
   requires k < |xs|
@@ -158,6 +159,7 @@ predicate Enabled(s: S, a: Action)
     || (Open(s.parent) && to == Cancelled)
   case Crash(_) => true
   case Recover => s.needRecover
+  case Sweep => s.parent == Sleeping && !s.needRecover
 }
 
 function Do(s: S, a: Action): S
@@ -197,6 +199,7 @@ function Do(s: S, a: Action): S
     var parent := if s.parent == Running then Queued else s.parent;
     s.(parent := parent, needRecover := false,
        pending := if parent == Sleeping then s.pending + [N(Worker, AskParent)] else s.pending)
+  case Sweep => s.(pending := s.pending + [N(Worker, AskParent)])
 }
 
 function Keep(xs: seq<Notifier>, p: Proc): seq<Notifier>
@@ -250,6 +253,7 @@ lemma InvStep(s: S, a: Action)
   case Sleep =>
   case ParentRests(to) =>
   case Recover =>
+  case Sweep =>
 }
 
 // While the parent sleeps with no child live, nothing undoes that but its
@@ -274,13 +278,33 @@ lemma PendingWakeGoesThrough(s: S, k: nat)
 
 // ----- What the proof does not cover -----
 
-// A crash of the command process between resting a child and its
-// childRested loses the only wake-up: the worker's recover() runs only when
-// the worker starts. (Finding in VERIFICATION.md.)
-lemma CommandCrashCanLoseTheWake()
+// Without the worker's sweep, a crash of the command process between
+// resting a child and its childRested loses the only wake-up (recover()
+// runs only when the worker starts): the invariant above does not survive it.
+lemma CommandCrashCanLoseThePendingWake()
   ensures var s := S(Sleeping, [CRest], [N(Command, AskParent)], NotEnding, false);
     Inv(s) && Enabled(s, Crash(Command)) && !Inv(Do(s, Crash(Command)))
 {}
+
+// The sweep each tick closes that: whatever was lost, while the worker is
+// up a parent asleep with no child live is woken by its next tick.
+lemma TickWakesASleeper(s: S)
+  requires s.parent == Sleeping && NoLive(s) && !s.needRecover
+  ensures
+    var t0 := Do(s, Sweep);
+    var k := |t0.pending| - 1;
+    var t1 := Do(t0, Ask(k));
+    var t2 := Do(t1, ListKids(k));
+    Do(t2, DoWake(k)).parent == Queued
+{
+  var t0 := Do(s, Sweep);
+  var k := |t0.pending| - 1;
+  var t1 := Do(t0, Ask(k));
+  assert t1.pending[k] == N(Worker, List);
+  var t2 := Do(t1, ListKids(k));
+  assert NoLive(t1);
+  assert t2.pending[k] == N(Worker, Wake);
+}
 
 // The wake's compare-and-set looks at the state alone. A childRested that
 // listed the children, then waited (reportBatches) while another woke the

@@ -237,6 +237,7 @@ export class SubagentQueue {
             return 0;
         await this.releaseMoved();
         await this.exclusive(() => this.expirePauses());
+        await this.exclusive(() => this.wakeSleepers());
         if (await this.options.held?.())
             return 0;
         let budget = Number.POSITIVE_INFINITY;
@@ -677,6 +678,26 @@ export class SubagentQueue {
             return;
         await this.wake(parent, children);
     }
+    /**
+     * Wake every sleeping parent none of whose children is live. A parent is
+     * woken by the childRested after its last child comes to rest; this pass,
+     * each tick and at recover, wakes one whose childRested never ran to the
+     * end (the store failed, or the process running it stopped).
+     */
+    async wakeSleepers() {
+        try {
+            for (const parent of await this.options.store.list({
+                role: 'parent',
+                states: ['sleeping'],
+            })) {
+                await this.childRested(parent.id);
+            }
+        }
+        catch (error) {
+            // Tried again next tick; claiming goes on meanwhile.
+            this.log.warn({ error: String(error) }, '[queue] could not wake sleeping parents');
+        }
+    }
     async wake(parent, children) {
         const reports = await reportBatches(children, this.options.skills, this.options.lists, parent.id);
         const moved = await this.move(parent, [parent.state], {
@@ -899,12 +920,7 @@ export class SubagentQueue {
                     requeued++;
             }
             // A parent left asleep whose last child finished as the process stopped.
-            for (const parent of await this.options.store.list({
-                role: 'parent',
-                states: ['sleeping'],
-            })) {
-                await this.childRested(parent.id);
-            }
+            await this.wakeSleepers();
             this.kick();
             return { requeued, failed };
         });

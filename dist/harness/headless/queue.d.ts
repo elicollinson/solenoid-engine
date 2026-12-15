@@ -176,6 +176,13 @@ export declare class SubagentQueue {
     private failChild;
     /** A child came to rest: if its parent is asleep and none are left going, wake it. */
     private childRested;
+    /**
+     * Wake every sleeping parent none of whose children is live. A parent is
+     * woken by the childRested after its last child comes to rest; this pass,
+     * each tick and at recover, wakes one whose childRested never ran to the
+     * end (the store failed, or the process running it stopped).
+     */
+    private wakeSleepers;
     private wake;
     /**
      * Stop a run where it is: the parent is `stopped`, its running children are
