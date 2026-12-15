@@ -86,6 +86,18 @@ Proofs: `verification/dafny/src/harness/headless/positions.dfy` (14 obligations)
 
 Not covered: `canonicalJson` (an extern, as far as this proof goes: identical means equal canonical JSON) and the hash. The old first-match counting fails the first result, which is the bug below.
 
+### AG-UI thread reducer: `src/harness/ag-ui/reducer.ts`
+
+Model: `verification/dafny/models/standalone/threadReducer.dfy` (19 obligations). The reducer is typed against `@ag-ui/core`'s schema types, which LemmaScript cannot take, so this is a **model** of the three operations every event but `MESSAGES_SNAPSHOT` goes through (`upsert`, `update`, `mapToolCall`), over messages with an id and any content.
+
+| Result | Says |
+|---|---|
+| `UpsertIsFramed`, `ChangeIsFramed` | An event replaces at most one message in place, or appends one at the end; nothing is removed or reordered, and every other message is the very same. |
+| `UpsertKeepsIdsUnique`, `RunKeepsIdsUnique` | A thread with unique message ids keeps them unique through any run of events, so `findLastIndex` reaches the only message with an id (`LastIsOnly`). |
+| `UnnamedMessageIsUntouched` | A message no event in a run names keeps its place and content. |
+
+`tests/harness/thread-reducer.test.ts` checks the same on the real `applyEvent`: 300 random streams of 30 events each, with ids drawn the way the encoder makes them (a UUID per assistant and reasoning message, `<call>:result`, `<call>:display`). It also checks that a tool call, once in the thread, is never lost. That last property depends on the id spaces staying apart: the test fails if a result may take an assistant message's id. This is why the repeated-id fix below matters.
+
 ## What is trusted
 
 1. **Externs.** The proofs treat `text` (`JSON.stringify(value) ?? 'null'`) in `checkpointLog.ts`, and `offerable` and `keyList` in `attenuation.ts`, as opaque functions. They do not depend on what these return: `text` is only compared with itself, and the other two only word a refusal (the differential test checks that wording).
@@ -97,7 +109,7 @@ Sanity checks: `lemma Vacuity() ensures false` does not verify against these fil
 
 ## Not verified yet
 
-Planned, in order: the AG-UI thread reducer, skill parsing, and the batch summaries.
+Planned, in order: skill parsing and the batch summaries.
 
 ## Code changes made for verification
 
