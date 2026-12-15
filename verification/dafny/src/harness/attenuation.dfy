@@ -51,6 +51,11 @@ function usable(tools: seq<Grantable>, readOnly: bool): seq<Grantable>
     tools
 }
 
+function groupTools(tools: seq<Grantable>, readOnly: bool): seq<Grantable>
+{
+  usable(SeqFilter((t: Grantable) => grantable(t.definition.function_.name), tools), readOnly)
+}
+
 const OPEN_TOOL_GROUP: string := "open_tool_group"
 
 const SUBAGENT_TOOL_NAMES: seq<string> := ["spawn_subagent", "subagent_summary", "read_subagent_transcript", "message_subagent", "cancel_subagent"]
@@ -64,12 +69,14 @@ method grant(parentTools: seq<Grantable>, parentGroups: seq<GrantableGroup>, rea
   ensures res.granted? && readOnly ==> forall t :: t in res.tools ==> t.kind != "write"
   // and groups only as non-empty parts of its parent's groups.
   ensures res.granted? ==> ScopedOk(res.groups, parentGroups, readOnly)
+  // Together: no tool a child can reach, held or in a group, is a subagent tool or the opener.
+  ensures res.granted? ==> forall sg, t :: sg in res.groups && t in sg.tools ==> grantable(Name(t))
   // Asked for nothing: everything the parent may pass on, and every group with something usable.
   ensures scope.tools.None? && scope.groups.None? ==> res.granted?
   ensures scope.tools.None? && scope.groups.None? ==>
     forall t :: t in parentTools && grantable(Name(t)) && (readOnly ==> t.kind != "write") ==> t in res.tools
   ensures scope.tools.None? && scope.groups.None? ==>
-    forall g :: g in parentGroups && |usable(g.tools, readOnly)| > 0 ==> ScopedGroup(g, usable(g.tools, readOnly)) in res.groups
+    forall g :: g in parentGroups && |groupTools(g.tools, readOnly)| > 0 ==> ScopedGroup(g, groupTools(g.tools, readOnly)) in res.groups
   // Asked for tools: exactly the tools named, each once; an unknown name is refused.
   ensures res.granted? && scope.tools.Some? ==> forall t :: t in res.tools ==> Name(t) in scope.tools.value
   ensures res.granted? && scope.tools.Some? ==> forall n :: n in scope.tools.value ==> exists t :: t in res.tools && Name(t) == n
@@ -89,21 +96,21 @@ method grant(parentTools: seq<Grantable>, parentGroups: seq<GrantableGroup>, rea
     while i_group_idx < |parentGroups|
       invariant (i_group_idx <= |parentGroups|)
       invariant ScopedOk(all, parentGroups, readOnly)
-      invariant forall k :: 0 <= k < i_group_idx && |usable(parentGroups[k].tools, readOnly)| > 0 ==>
-        ScopedGroup(parentGroups[k], usable(parentGroups[k].tools, readOnly)) in all
+      invariant forall k :: 0 <= k < i_group_idx && |groupTools(parentGroups[k].tools, readOnly)| > 0 ==>
+        ScopedGroup(parentGroups[k], groupTools(parentGroups[k].tools, readOnly)) in all
     {
       var group := parentGroups[i_group_idx];
-      var i_t1 := usable(group.tools, readOnly);
+      var i_t1 := groupTools(group.tools, readOnly);
       var tools := i_t1;
-      UsableSpec(group.tools, readOnly);
+      GroupToolsSpec(group.tools, readOnly);
       if (|tools| > 0) {
         all := (all + [ScopedGroup(group, tools)]);
       }
       i_group_idx := i_group_idx + 1;
     }
     UsableSpec(parentHeld, readOnly);
-    forall g | g in parentGroups && |usable(g.tools, readOnly)| > 0
-      ensures ScopedGroup(g, usable(g.tools, readOnly)) in all
+    forall g | g in parentGroups && |groupTools(g.tools, readOnly)| > 0
+      ensures ScopedGroup(g, groupTools(g.tools, readOnly)) in all
     {
       var k :| 0 <= k < |parentGroups| && parentGroups[k] == g;
     }
@@ -149,6 +156,7 @@ method grant(parentTools: seq<Grantable>, parentGroups: seq<GrantableGroup>, rea
         return refused(((("Unknown tools " + SeqJoin(unknown, ", ")) + "; a subagent can have: ") + offerable(resolvable, readOnly)));
       }
       var asked: seq<string> := [];
+      assert forall n :: n in i_scope_tools_val ==> n in resolvable;
       var i_n_idx := 0;
       while i_n_idx < |i_scope_tools_val|
         invariant (i_n_idx <= |i_scope_tools_val|)
@@ -162,6 +170,7 @@ method grant(parentTools: seq<Grantable>, parentGroups: seq<GrantableGroup>, rea
           asked := (asked + [n]);
           if (n in resolvable) {
             var i_tool_val := resolvable[n];
+            assert Name(i_tool_val) == n;
             requestedTools := (requestedTools + [i_tool_val]);
           }
         }
@@ -195,6 +204,7 @@ method grant(parentTools: seq<Grantable>, parentGroups: seq<GrantableGroup>, rea
         return refused(((("Unknown tool groups " + SeqJoin(unknownGroups, ", ")) + "; available groups: ") + keyList(groupByName)));
       }
       var opened_: seq<string> := [];
+      assert forall g :: g in i_scope_groups_val ==> g in groupByName;
       var i_groupName_idx := 0;
       while i_groupName_idx < |i_scope_groups_val|
         invariant (i_groupName_idx <= |i_scope_groups_val|)
@@ -208,12 +218,14 @@ method grant(parentTools: seq<Grantable>, parentGroups: seq<GrantableGroup>, rea
           opened_ := (opened_ + [groupName]);
           if (groupName in groupByName) {
             var i_group_val := groupByName[groupName];
-            var i_t3 := usable(i_group_val.tools, readOnly);
+            var i_t3 := groupTools(i_group_val.tools, readOnly);
             var tools := i_t3;
-            UsableSpec(i_group_val.tools, readOnly);
+            GroupToolsSpec(i_group_val.tools, readOnly);
             if (|tools| == 0) {
-              return refused((("Tool group \"" + groupName) + "\" has no tools available for a read-only subagent"));
+              var why := (if ((|i_group_val.tools| > 0) && (|groupTools(i_group_val.tools, false)| == 0)) then "a subagent can be given" else "available for a read-only subagent");
+              return refused(((("Tool group \"" + groupName) + "\" has no tools ") + why));
             }
+            assert i_group_val.name == groupName;
             groups := (groups + [ScopedGroup(i_group_val, tools)]);
           }
         }
@@ -241,7 +253,14 @@ ghost predicate ScopedOk(gs: seq<ScopedGroup>, parentGroups: seq<GrantableGroup>
 {
   forall sg :: sg in gs ==>
     sg.group in parentGroups && |sg.tools| > 0 &&
-    forall t :: t in sg.tools ==> t in sg.group.tools && (readOnly ==> t.kind != "write")
+    forall t :: t in sg.tools ==> t in sg.group.tools && grantable(Name(t)) && (readOnly ==> t.kind != "write")
+}
+
+lemma GroupToolsSpec(tools: seq<Grantable>, readOnly: bool)
+  ensures forall t :: t in groupTools(tools, readOnly) <==>
+    t in tools && grantable(Name(t)) && (readOnly ==> t.kind != "write")
+{
+  UsableSpec(SeqFilter((t: Grantable) => grantable(t.definition.function_.name), tools), readOnly);
 }
 
 lemma UsableSpec(tools: seq<Grantable>, readOnly: bool)

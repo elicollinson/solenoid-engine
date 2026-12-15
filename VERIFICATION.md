@@ -31,21 +31,21 @@ Proofs: `verification/dafny/src/harness/checkpointLog.dfy`, plus two models. 32 
 
 ### Subagent tool attenuation: `src/harness/attenuation.ts`
 
-Proofs: `verification/dafny/src/harness/attenuation.dfy` (6 obligations). `SubagentManager.spawn` used to work this out inline; it now calls `grantChildTools`, throws its refusal, and builds the child's group opener from the groups it grants. The proof is about the code itself, translated by LemmaScript, not a model.
+Proofs: `verification/dafny/src/harness/attenuation.dfy` (7 obligations). `SubagentManager.spawn` used to work this out inline; it now calls `grantChildTools`, throws its refusal, and builds the child's group opener from the groups it grants. The proof is about the code itself, translated by LemmaScript, not a model.
 
 For every parent (held tools, groups, read-only or not) and every request, when `grant` grants:
 
 | Result | Says |
 |---|---|
 | tools from the parent | Each tool given is one the parent holds or has in one of its groups. |
-| depth one | No tool given is a subagent tool (`spawn_subagent`, ...) or the group opener. |
+| depth one | No tool given, held or inside a granted group, is a subagent tool (`spawn_subagent`, ...) or the group opener. |
 | read-only | A read-only child gets no `write` tool, neither directly nor in a group. |
-| groups | Each group given is one of the parent's, cut to some of its own tools, none a write when read-only, and not empty. |
+| groups | Each group given is one of the parent's, cut to some of its own tools, none of them one a child could not be given by name, none a write when read-only, and not empty. |
 | named tools | Asked for tools by name, the child gets exactly those, each once; asking for a name the parent cannot pass on is refused. Asked only for groups, it gets no loose tools. |
 | named groups | Asked for groups, it gets exactly those, and asking for an unknown one is refused. |
 | no request | It gets every tool the parent may pass on (the non-writes when read-only), and every group with something usable. |
 
-What it does **not** say: that the tools *inside* a granted group are grantable. Groups are passed on as the parent has them, so depth one also rests on no group holding a subagent tool or the opener. The engine builds no such group today; see "Findings".
+Group tools are filtered the same way as held tools (since the hardening below), so depth one rests on nothing outside this function.
 
 Two tests tie the proof to the rest of the code: `tests/harness/attenuation.test.ts` runs `grantChildTools` against the pre-move inline code on 2000 random parents and requests (tools, groups and refusal wording all equal), and `tests/harness/subagent-attenuation.test.ts` checks that the tools `SubagentManager` builds are exactly the names the proof withholds.
 
@@ -105,7 +105,7 @@ All behaviour-preserving. Lint, typecheck and tests pass.
 
 If that happens in another process sharing the same SQLite file (the default `~/.solenoid/checkpoints.db`), this process's next save is diffed against lists the rows no longer hold. The model's `ExternalRewriteCanBreakBase` shows such a state. In the common case the remote copy at the same seq has the same content, and the base is still right. It goes wrong only when the two differ at the same seq, as after a fork between devices. Likelihood: low. Status: open. A possible fix is to stamp the cache with something every rewrite changes (for example the last row's `created_at`), not the seq alone.
 
-**Groups are passed to a child unfiltered.** A child asked for tools by name never gets a subagent tool or the opener: `grant` refuses those names. Tools that reach it inside a group are not checked the same way. Depth one therefore also depends on no `ToolGroup` containing `spawn_subagent` and the like, or `open_tool_group`. Nothing in the engine builds such a group, but `ToolGroup` is a public interface and `defineToolGroup` does not check its tools, so an app could. Not a bug in the engine today; a cheap hardening is to apply `grantable` to group tools too (the proof would then cover depth one outright). Status: open, a suggestion.
+**Hardened: groups were passed to a child unfiltered.** A child asked for tools by name never got a subagent tool or the opener, but tools reaching it inside a group were not checked, so depth one also relied on no `ToolGroup` holding one. Nothing in the engine built such a group, but `ToolGroup` is public and `defineToolGroup` does not check. Now `groupTools` drops them from every group a child is given, a group left with nothing is not given (or, asked for, is refused with "has no tools a subagent can be given"), and the proof covers depth one outright. Tested in `tests/harness/attenuation.test.ts`.
 
 **Fixed: a sleeping parent's wake-up was lost if `childRested` did not run to the end.** The wake-up was edge-triggered: only the `childRested` after a child came to rest woke the parent, and nothing looked again until the worker's next `recover()`, at start. One failed store read in `childRested`, or a command-only process stopping after `answer` or `cancelChildren` rested the last child, left the parent asleep with every child done until the worker restarted. Reproduced against the real queue; now tested (`tests/harness/headless-queue.test.ts`, "a parent whose wake-up was lost"). Fix: the worker's tick runs `wakeSleepers`, the pass `recover()` already made, so a lost wake-up is made good at the next tick. A store error in that pass is logged and tried again next tick (in `recover()` it used to throw).
 

@@ -51,6 +51,11 @@ function usable(tools: seq<Grantable>, readOnly: bool): seq<Grantable>
     tools
 }
 
+function groupTools(tools: seq<Grantable>, readOnly: bool): seq<Grantable>
+{
+  usable(SeqFilter((t: Grantable) => grantable(t.definition.function_.name), tools), readOnly)
+}
+
 const OPEN_TOOL_GROUP: string := "open_tool_group"
 
 const SUBAGENT_TOOL_NAMES: seq<string> := ["spawn_subagent", "subagent_summary", "read_subagent_transcript", "message_subagent", "cancel_subagent"]
@@ -67,7 +72,7 @@ method grant(parentTools: seq<Grantable>, parentGroups: seq<GrantableGroup>, rea
       invariant (i_group_idx <= |parentGroups|)
     {
       var group := parentGroups[i_group_idx];
-      var i_t1 := usable(group.tools, readOnly);
+      var i_t1 := groupTools(group.tools, readOnly);
       var tools := i_t1;
       if (|tools| > 0) {
         all := (all + [ScopedGroup(group, tools)]);
@@ -162,10 +167,11 @@ method grant(parentTools: seq<Grantable>, parentGroups: seq<GrantableGroup>, rea
           opened_ := (opened_ + [groupName]);
           if (groupName in groupByName) {
             var i_group_val := groupByName[groupName];
-            var i_t3 := usable(i_group_val.tools, readOnly);
+            var i_t3 := groupTools(i_group_val.tools, readOnly);
             var tools := i_t3;
             if (|tools| == 0) {
-              return refused((("Tool group \"" + groupName) + "\" has no tools available for a read-only subagent"));
+              var why := (if ((|i_group_val.tools| > 0) && (|groupTools(i_group_val.tools, false)| == 0)) then "a subagent can be given" else "available for a read-only subagent");
+              return refused(((("Tool group \"" + groupName) + "\" has no tools ") + why));
             }
             groups := (groups + [ScopedGroup(i_group_val, tools)]);
           }

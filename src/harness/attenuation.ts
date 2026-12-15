@@ -8,7 +8,8 @@
  *   - never the subagent tools or the parent's own group opener, so depth
  *     stays at one;
  *   - no write tool when the child, or its parent, is read-only;
- *   - groups only as subsets of the parent's groups.
+ *   - groups only as subsets of the parent's groups, without any tool it
+ *     could not be given by name.
  *
  * Pure, and generic over the tool, so it can be proved (VERIFICATION.md).
  * SubagentManager.spawn throws the refusal and builds the child's opener
@@ -84,6 +85,15 @@ export function usable(tools: readonly Grantable[], readOnly: boolean): Grantabl
   return readOnly ? tools.filter((t) => t.kind !== 'write') : [...tools];
 }
 
+/** The tools of a group a child may be given: its grantable tools, usable as above. */
+export function groupTools(tools: readonly Grantable[], readOnly: boolean): Grantable[] {
+  //@ verify
+  return usable(
+    tools.filter((t) => grantable(t.definition.function.name)),
+    readOnly
+  );
+}
+
 /** For a refusal: the tools a child could be given, by name. Wording only, not proved. */
 //@ extern
 function offerable(resolvable: Map<string, Grantable>, readOnly: boolean): string {
@@ -127,7 +137,7 @@ export function grant(
     const held = usable(parentHeld, readOnly);
     const all: ScopedGroup[] = [];
     for (const group of parentGroups) {
-      const tools = usable(group.tools, readOnly);
+      const tools = groupTools(group.tools, readOnly);
       if (tools.length > 0) all.push({ group, tools });
     }
     return { kind: 'granted', tools: held, groups: all };
@@ -192,12 +202,14 @@ export function grant(
       opened.push(groupName);
       const group = groupByName.get(groupName);
       if (group === undefined) continue;
-      const tools = usable(group.tools, readOnly);
+      const tools = groupTools(group.tools, readOnly);
       if (tools.length === 0) {
-        return {
-          kind: 'refused',
-          error: `Tool group "${groupName}" has no tools available for a read-only subagent`,
-        };
+        // Only tools no child may have: say so. Otherwise, as before the hardening.
+        const why =
+          group.tools.length > 0 && groupTools(group.tools, false).length === 0
+            ? 'a subagent can be given'
+            : 'available for a read-only subagent';
+        return { kind: 'refused', error: `Tool group "${groupName}" has no tools ${why}` };
       }
       groups.push({ group, tools });
     }

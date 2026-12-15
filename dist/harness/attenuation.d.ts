@@ -8,7 +8,8 @@
  *   - never the subagent tools or the parent's own group opener, so depth
  *     stays at one;
  *   - no write tool when the child, or its parent, is read-only;
- *   - groups only as subsets of the parent's groups.
+ *   - groups only as subsets of the parent's groups, without any tool it
+ *     could not be given by name.
  *
  * Pure, and generic over the tool, so it can be proved (VERIFICATION.md).
  * SubagentManager.spawn throws the refusal and builds the child's opener
@@ -70,6 +71,8 @@ export type ChildGrant<T extends Grantable, G extends GrantableGroup> = {
 export declare function grantable(name: string): boolean;
 /** The tools of `tools` a child may use: all, or the non-writes when read-only. */
 export declare function usable(tools: readonly Grantable[], readOnly: boolean): Grantable[];
+/** The tools of a group a child may be given: its grantable tools, usable as above. */
+export declare function groupTools(tools: readonly Grantable[], readOnly: boolean): Grantable[];
 /**
  * The tools and groups a child is given, from its parent's held tools and
  * groups, or why it cannot have what it asked for.

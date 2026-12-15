@@ -165,10 +165,20 @@ describe('grantChildTools', () => {
     const kinds = ['read', 'write', 'internal'];
     for (let run = 0; run < 2000; run++) {
       const tool = () => makeTool(r.pick(NAMES), r.pick(kinds));
+      const groupTool = () =>
+        makeTool(
+          r.pick(NAMES.filter((n) => !UNGRANTABLE.has(n) && n !== OPEN_TOOL_GROUP)),
+          r.pick(kinds)
+        );
       const parentTools = Array.from({ length: Math.floor(r.next() * 5) }, tool);
       const parentGroups: Group[] = r
         .some(GROUP_NAMES, 3)
-        .map((name) => ({ name, tools: Array.from({ length: Math.floor(r.next() * 4) }, tool) }));
+        // Groups as the engine builds them: no subagent tool or opener inside
+        // (since the hardening, those are dropped; tested below).
+        .map((name) => ({
+          name,
+          tools: Array.from({ length: Math.floor(r.next() * 4) }, groupTool),
+        }));
       const readOnly = r.next() < 0.5;
       const scope: Scope = {};
       if (r.next() < 0.6) scope.tools = r.some([...NAMES, 'unknown'], 3);
