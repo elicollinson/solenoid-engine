@@ -189,3 +189,29 @@ describe('grantChildTools', () => {
     expect(grant.groups[0]?.group.summary).toBe('kept');
   });
 });
+
+describe('a group that holds a tool no child may have', () => {
+  const spawn = makeTool('spawn_subagent', 'internal');
+  const opener = makeTool(OPEN_TOOL_GROUP, 'internal');
+  const read = makeTool('read_a', 'read');
+  const group = { name: 'notes', tools: [read, spawn, opener] };
+
+  test('is passed on without it, asked for or not', () => {
+    for (const scope of [{}, { groups: ['notes'] }]) {
+      const grant = grantChildTools([], [group], false, scope);
+      if (grant.kind !== 'granted') throw new Error(grant.error);
+      expect(grant.groups.map((g) => g.tools.map(toolName))).toEqual([['read_a']]);
+    }
+  });
+
+  test('with nothing else in it, is not passed on, and asking for it is refused', () => {
+    const only = { name: 'spawning', tools: [spawn] };
+    const grant = grantChildTools([], [only], false, {});
+    if (grant.kind !== 'granted') throw new Error(grant.error);
+    expect(grant.groups).toEqual([]);
+    expect(grantChildTools([], [only], false, { groups: ['spawning'] })).toEqual({
+      kind: 'refused',
+      error: 'Tool group "spawning" has no tools a subagent can be given',
+    });
+  });
+});
