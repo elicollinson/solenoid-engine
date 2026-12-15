@@ -74,6 +74,18 @@ The table is tied to the code by test: the store every queue test runs on (`test
 | `TickWakesASleeper` | And whatever was lost (a crash of the command process, a store error mid-`childRested`), while the worker is up its next tick wakes a parent asleep with no child live: `wakeSleepers` runs `childRested` for every sleeping parent. Without that pass, `CommandCrashCanLoseThePendingWake` shows the gap it closes. |
 | `StaleWakeCanWakeTooEarly` | What can still go wrong; see "Findings". |
 
+### Idempotency keys: `src/harness/headless/positions.ts`
+
+Proofs: `verification/dafny/src/harness/headless/positions.dfy` (14 obligations). A headless write's key includes its position among identical calls (same tool, same arguments) in the transcript; `callPosition` lists the transcript's calls and `positionOf` counts.
+
+| Result | Says |
+|---|---|
+| `positionOf` postconditions | The position of a call is the number of identical calls up to and including the last call with its id. A call not found, or asked about with no id, comes after every identical call, or first. Always at least one. |
+| `LaterIdenticalCallIsLater` | Two identical calls in one transcript never share a position, so never a key: a task that means to make a write twice makes it twice. |
+| `PositionIgnoresTheRest` | A position depends only on which earlier calls are identical, not on their ids or on the other calls, so the k-th identical write of a retry has the key of the first attempt's k-th. |
+
+Not covered: `canonicalJson` (an extern, as far as this proof goes: identical means equal canonical JSON) and the hash. The old first-match counting fails the first result, which is the bug below.
+
 ## What is trusted
 
 1. **Externs.** The proofs treat `text` (`JSON.stringify(value) ?? 'null'`) in `checkpointLog.ts`, and `offerable` and `keyList` in `attenuation.ts`, as opaque functions. They do not depend on what these return: `text` is only compared with itself, and the other two only word a refusal (the differential test checks that wording).
@@ -85,7 +97,7 @@ Sanity checks: `lemma Vacuity() ensures false` does not verify against these fil
 
 ## Not verified yet
 
-Planned, in order: idempotency keys (`headless/idempotency.ts`), the AG-UI thread reducer, and skill parsing.
+Planned, in order: the AG-UI thread reducer, skill parsing, and the batch summaries.
 
 ## Code changes made for verification
 
@@ -110,3 +122,6 @@ If that happens in another process sharing the same SQLite file (the default `~/
 **Fixed: a sleeping parent's wake-up was lost if `childRested` did not run to the end.** The wake-up was edge-triggered: only the `childRested` after a child came to rest woke the parent, and nothing looked again until the worker's next `recover()`, at start. One failed store read in `childRested`, or a command-only process stopping after `answer` or `cancelChildren` rested the last child, left the parent asleep with every child done until the worker restarted. Reproduced against the real queue; now tested (`tests/harness/headless-queue.test.ts`, "a parent whose wake-up was lost"). Fix: the worker's tick runs `wakeSleepers`, the pass `recover()` already made, so a lost wake-up is made good at the next tick. A store error in that pass is logged and tried again next tick (in `recover()` it used to throw).
 
 **A wake-up held up in one process can land after the parent has slept again.** `wake` moves the parent with `move(parent, [parent.state], ...)`: the compare-and-set checks the state alone. A `childRested` that saw the parent asleep with no child live, then waited (building the report reads the skills and creates lists), can be overtaken: another process wakes the parent, the worker runs it, it queues a new child and sleeps on it. The held-up wake still finds it `sleeping`, and wakes it with the new child live (ABA). Reproduced with two command-only queues over one store: the parent was moved to `queued` while a child was `running`, told "Your subagents have finished", and given the earlier batch's failure a second time. In that run it then slept again and finished correctly. A model that took the duplicate report at its word could retry the failed items twice. The model shows it as `StaleWakeCanWakeTooEarly`. Likelihood: low (it needs two wakers and a slow store); impact: a spurious parent turn on stale news. Status: open, needs a design choice. The compare-and-set needs to see more than the state, for example `updatedAt` or a sleep counter, which changes `QueueStore.update`'s contract.
+
+
+**Fixed: a write repeated in a later turn was skipped when the server repeats call ids.** A model server that sends no tool call ids is given `call_<index>` (`providers.ts`), so the first call of every turn is `call_0`. `callPosition` took the first call with the id, so a second identical write in a later turn got the first one's position, hence its key, and was answered from the store instead of being made. Now the last call with the id counts (the current turn's), which is the same as before whenever ids are unique (randomized test against the old code). Tested in `tests/harness/idempotency.test.ts`.

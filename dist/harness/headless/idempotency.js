@@ -13,6 +13,7 @@
  * the second is a different write, and a retry's second matches it.
  */
 import { createHash } from 'node:crypto';
+import { positionOf } from './positions.js';
 /** JSON with object keys in order, so equal values always read the same. */
 export function canonicalJson(value) {
     if (value === null || typeof value !== 'object')
@@ -31,17 +32,16 @@ export function canonicalJson(value) {
  */
 export function callPosition(messages, toolCallId, tool, args) {
     const wanted = canonicalJson(args);
-    let position = 0;
+    const calls = [];
     for (const message of messages) {
         for (const call of message.toolCalls ?? []) {
-            if (call.name !== tool || canonicalJson(call.arguments) !== wanted)
-                continue;
-            position++;
-            if (call.id === toolCallId)
-                return position;
+            calls.push({
+                id: call.id,
+                same: call.name === tool && canonicalJson(call.arguments) === wanted,
+            });
         }
     }
-    return Math.max(position, 1);
+    return positionOf(calls, toolCallId);
 }
 export function idempotencyKey(scope, tool, args, position) {
     return createHash('sha256')

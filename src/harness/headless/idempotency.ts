@@ -14,6 +14,7 @@
  */
 import { createHash } from 'node:crypto';
 import type { AgentTool, ChatMessage } from '../../core/index.js';
+import { type CallSite, positionOf } from './positions.js';
 import type { IdempotencyStore } from './types.js';
 
 /** JSON with object keys in order, so equal values always read the same. */
@@ -38,15 +39,16 @@ export function callPosition(
   args: unknown
 ): number {
   const wanted = canonicalJson(args);
-  let position = 0;
+  const calls: CallSite[] = [];
   for (const message of messages) {
     for (const call of message.toolCalls ?? []) {
-      if (call.name !== tool || canonicalJson(call.arguments) !== wanted) continue;
-      position++;
-      if (call.id === toolCallId) return position;
+      calls.push({
+        id: call.id,
+        same: call.name === tool && canonicalJson(call.arguments) === wanted,
+      });
     }
   }
-  return Math.max(position, 1);
+  return positionOf(calls, toolCallId);
 }
 
 export interface IdempotencyScope {

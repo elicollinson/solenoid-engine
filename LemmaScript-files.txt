@@ -1,3 +1,4 @@
 src/harness/checkpointLog.ts
 src/mcp/manager.ts
 src/harness/attenuation.ts
+src/harness/headless/positions.ts

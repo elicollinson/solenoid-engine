@@ -131,3 +131,50 @@ describe('a keyed write', () => {
     expect(withIdempotency(read, new InMemoryIdempotencyStore(), scope)).toBe(read);
   });
 });
+
+describe('callPosition, against the first-match counting it replaced', () => {
+  /** callPosition before ids could repeat: the first call with the id. */
+  function firstMatch(
+    messages: readonly ChatMessage[],
+    toolCallId: string | undefined,
+    tool: string,
+    args: unknown
+  ): number {
+    const wanted = canonicalJson(args);
+    let position = 0;
+    for (const message of messages) {
+      for (const call of message.toolCalls ?? []) {
+        if (call.name !== tool || canonicalJson(call.arguments) !== wanted) continue;
+        position++;
+        if (call.id === toolCallId) return position;
+      }
+    }
+    return Math.max(position, 1);
+  }
+
+  test('agrees whenever call ids are unique', () => {
+    let state = 7;
+    const next = () => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return state / 2 ** 32;
+    };
+    const pick = <T>(xs: readonly T[]) => xs[Math.floor(next() * xs.length)] as T;
+    for (let run = 0; run < 500; run++) {
+      let id = 0;
+      const messages: ChatMessage[] = Array.from({ length: Math.floor(next() * 4) }, () => ({
+        role: 'assistant' as const,
+        content: '',
+        toolCalls: Array.from({ length: Math.floor(next() * 4) }, () => ({
+          id: `c${id++}`,
+          name: pick(['notes_save', 'notes_read']),
+          arguments: { note: pick(['a', 'b']) },
+        })),
+      }));
+      const asking = pick([...Array.from({ length: id }, (_, i) => `c${i}`), 'missing', undefined]);
+      const args = { note: pick(['a', 'b']) };
+      expect(callPosition(messages, asking, 'notes_save', args)).toBe(
+        firstMatch(messages, asking, 'notes_save', args)
+      );
+    }
+  });
+});
