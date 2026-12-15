@@ -74,7 +74,6 @@ function before(
         );
       }
       for (const n of new Set(opts.tools)) {
-        // biome-ignore lint/style/noNonNullAssertion: as the original
         requestedTools.push(resolvable.get(n)!);
       }
       if (readOnly) {
@@ -96,7 +95,6 @@ function before(
         );
       }
       for (const groupName of new Set(opts.groups)) {
-        // biome-ignore lint/style/noNonNullAssertion: as the original
         const group = groupByName.get(groupName)!;
         const filtered = readOnly
           ? group.tools.filter((t) => t.kind !== 'write')
