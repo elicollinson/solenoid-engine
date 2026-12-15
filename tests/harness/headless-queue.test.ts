@@ -724,6 +724,55 @@ describe('commands from another process', () => {
   });
 });
 
+describe('a parent whose wake-up was lost', () => {
+  test('is woken at the next tick when the store failed on the last child rested', async () => {
+    w = await world({ notes: { n1: 'a' } });
+    const release = gate();
+    w.provider.handlers.set('ingest', async (turn) => {
+      await release.promise;
+      return childHandler(turn);
+    });
+    const started = await w.queue.start({ scope: 'wf-1', skill: 'sweep' });
+    while (w.store.get(started.id)!.state !== 'sleeping') await settle();
+
+    // The store fails once, on childRested's listing of the children.
+    const list = w.store.list.bind(w.store);
+    let fail = true;
+    w.store.list = (filter) => {
+      if (fail && filter.rootId === started.id && filter.role === 'child' && !filter.states) {
+        fail = false;
+        throw new Error('database is locked');
+      }
+      return list(filter);
+    };
+    release.resolve();
+    await w.queue.idle();
+    expect(w.children(started.id).map((c) => c.state)).toEqual(['done']);
+
+    await w.queue.tick();
+    await w.queue.idle();
+    expect(w.store.get(started.id)!.state).toBe('done');
+  });
+
+  test('is woken at the next tick when a command process stopped before its childRested', async () => {
+    w = await world({ notes: { n1: 'a' } });
+    w.grants.delete('notes.write');
+    const started = await w.queue.start({ scope: 'wf-1', skill: 'sweep' });
+    await w.queue.idle();
+    const [child] = w.children(started.id);
+    expect(child!.state).toBe('paused');
+    expect(w.store.get(started.id)!.state).toBe('sleeping');
+
+    // What a command process's answer() leaves when it stops between refusing
+    // the child and its childRested.
+    w.store.update(child!.id, ['paused'], { state: 'failed', error: 'not approved', pause: null });
+
+    await w.queue.tick();
+    await w.queue.idle();
+    expect(w.store.get(started.id)!.state).toBe('done');
+  });
+});
+
 describe('a worker that restarts', () => {
   test('a child cut off before any write is put back and carries on from its checkpoint', async () => {
     w = await world({ notes: { n1: 'a' } });
