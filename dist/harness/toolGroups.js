@@ -25,7 +25,9 @@
 import { authoredText } from '@elicollinson/solenoid-security';
 import { z } from 'zod';
 import { defineTool, toolName, } from '../core/index.js';
-export const OPEN_TOOL_GROUP = 'open_tool_group';
+import { OPEN_TOOL_GROUP } from './attenuation.js';
+// Defined with the rule that no child is given it (attenuation.ts).
+export { OPEN_TOOL_GROUP };
 const NAME = /^[a-z][a-z0-9_]*$/;
 /**
  * A group, declared where it is written. Its briefing is registered as

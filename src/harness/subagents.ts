@@ -23,21 +23,13 @@ import { type Message, contentToText } from '@ag-ui/core';
 import { z } from 'zod';
 import { type AgentTool, defineTool, toolName, truncate } from '../core/index.js';
 import { parseToolArgs, toolStatus } from './ag-ui/reducer.js';
+import { grantChildTools } from './attenuation.js';
 import { describeRunError } from './messages.js';
 import { SUBAGENT_NEWS, SUBAGENT_STARTED, SUBAGENT_STATUS } from './prompt.js';
 import type { Background, Session } from './session.js';
-import { OPEN_TOOL_GROUP, type ToolGroup, toolGroupOpener } from './toolGroups.js';
+import { type ToolGroup, toolGroupOpener } from './toolGroups.js';
 
 export type SubagentStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
-
-/** Subagent management tools that can never be granted to a child (depth stays strictly 1). */
-const SUBAGENT_TOOL_NAMES = new Set([
-  'spawn_subagent',
-  'subagent_summary',
-  'read_subagent_transcript',
-  'message_subagent',
-  'cancel_subagent',
-]);
 
 /** How many subagents one session may start. */
 const MAX_SUBAGENTS = 8;
@@ -135,93 +127,16 @@ export class SubagentManager implements Background {
     const opts: SpawnSubagentOptions = Array.isArray(spec) ? { tools: spec } : (spec ?? {});
     const effectiveReadOnly = Boolean(this.options.readOnly || opts.readOnly);
 
-    const parentHeld = this.options.tools.filter((t) => {
-      const n = toolName(t);
-      return n !== OPEN_TOOL_GROUP && !SUBAGENT_TOOL_NAMES.has(n);
-    });
-    const parentGroups = this.options.toolGroups ?? [];
-    const hasExplicitScope = opts.tools !== undefined || opts.groups !== undefined;
-
-    let tools: AgentTool[];
-    if (!hasExplicitScope) {
-      const held = effectiveReadOnly
-        ? parentHeld.filter((t) => t.kind !== 'write')
-        : [...parentHeld];
-      const scopedGroups = parentGroups
-        .map((group) => ({
-          ...group,
-          tools: effectiveReadOnly
-            ? group.tools.filter((t) => t.kind !== 'write')
-            : [...group.tools],
-        }))
-        .filter((group) => group.tools.length > 0);
-      const opener = toolGroupOpener(scopedGroups);
-      tools = [...held, ...(opener ? [opener] : [])];
-    } else {
-      const resolvable = new Map<string, AgentTool>();
-      for (const tool of parentHeld) {
-        resolvable.set(toolName(tool), tool);
-      }
-      for (const group of parentGroups) {
-        for (const tool of group.tools) {
-          const n = toolName(tool);
-          if (n !== OPEN_TOOL_GROUP && !SUBAGENT_TOOL_NAMES.has(n) && !resolvable.has(n)) {
-            resolvable.set(n, tool);
-          }
-        }
-      }
-
-      const requestedTools: AgentTool[] = [];
-      if (opts.tools !== undefined) {
-        const unknown = opts.tools.filter((n) => !resolvable.has(n));
-        if (unknown.length) {
-          const grantable = [...resolvable.values()]
-            .filter((t) => !effectiveReadOnly || t.kind !== 'write')
-            .map(toolName);
-          throw new Error(
-            `Unknown tools ${unknown.join(', ')}; a subagent can have: ${grantable.join(', ')}`
-          );
-        }
-        for (const n of new Set(opts.tools)) {
-          requestedTools.push(resolvable.get(n)!);
-        }
-        if (effectiveReadOnly) {
-          const writes = requestedTools.filter((t) => t.kind === 'write');
-          if (writes.length) {
-            throw new Error(
-              `Cannot grant write tools ${writes.map(toolName).join(', ')} to a read-only subagent`
-            );
-          }
-        }
-      }
-
-      let opener: AgentTool | undefined;
-      if (opts.groups !== undefined) {
-        const groupByName = new Map(parentGroups.map((g) => [g.name, g]));
-        const unknownGroups = opts.groups.filter((g) => !groupByName.has(g));
-        if (unknownGroups.length) {
-          throw new Error(
-            `Unknown tool groups ${unknownGroups.join(', ')}; available groups: ${[...groupByName.keys()].join(', ')}`
-          );
-        }
-        const scopedGroups: ToolGroup[] = [];
-        for (const groupName of new Set(opts.groups)) {
-          const group = groupByName.get(groupName)!;
-          const filtered = effectiveReadOnly
-            ? group.tools.filter((t) => t.kind !== 'write')
-            : [...group.tools];
-          if (!filtered.length) {
-            throw new Error(
-              `Tool group "${groupName}" has no tools available for a read-only subagent`
-            );
-          }
-          scopedGroups.push({ ...group, tools: filtered });
-        }
-        opener = toolGroupOpener(scopedGroups);
-      }
-
-      tools = [...requestedTools, ...(opener ? [opener] : [])];
-    }
+    // What the child may have: proved in attenuation.ts (VERIFICATION.md).
+    const grant = grantChildTools(
+      this.options.tools,
+      this.options.toolGroups ?? [],
+      effectiveReadOnly,
+      opts
+    );
+    if (grant.kind === 'refused') throw new Error(grant.error);
+    const opener = toolGroupOpener(grant.groups.map(({ group, tools }) => ({ ...group, tools })));
+    const tools: AgentTool[] = [...grant.tools, ...(opener ? [opener] : [])];
 
     const id = `sa-${this.next++}`;
     const child: Subagent = {

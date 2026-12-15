@@ -1,5 +1,6 @@
 import { type AgentTool } from '../core/index.js';
-export declare const OPEN_TOOL_GROUP = "open_tool_group";
+import { OPEN_TOOL_GROUP } from './attenuation.js';
+export { OPEN_TOOL_GROUP };
 export interface ToolGroup {
     /** Lowercase snake_case: what the model passes to open it. */
     name: string;

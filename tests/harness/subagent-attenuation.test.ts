@@ -15,6 +15,7 @@ import {
   type ChatOptions,
   type ChatProvider,
 } from '../../src/core/index.js';
+import { SUBAGENT_TOOL_NAMES as PROVED_UNGRANTABLE } from '../../src/harness/attenuation.js';
 import {
   OPEN_TOOL_GROUP,
   Session,
@@ -106,7 +107,7 @@ interface RecordedChild {
 
 function createTrackingManager(opts: {
   tools: AgentTool[];
-  toolGroups?: typeof remindersGroup[];
+  toolGroups?: (typeof remindersGroup)[];
   readOnly?: boolean;
   scripts?: Step[][];
 }) {
@@ -143,7 +144,8 @@ class ParentChildRouterProvider implements ChatProvider {
   ) {}
 
   async chat(messages: ChatMessage[], opts: ChatOptions): Promise<ChatMessage> {
-    const isChild = messages[0]?.role === 'system' && messages[0].content.includes('You are a subagent.');
+    const isChild =
+      messages[0]?.role === 'system' && messages[0].content.includes('You are a subagent.');
     const queue = isChild ? this.childSteps : this.parentSteps;
     (isChild ? this.childCalls : this.parentCalls).push(messages.map((m) => ({ ...m })));
     (isChild ? this.childOffered : this.parentOffered).push(opts.tools.map((t) => t.function.name));
@@ -523,5 +525,15 @@ describe('Subagent monotonic privilege attenuation', () => {
     } finally {
       await harness.close();
     }
+  });
+});
+
+describe('the proved attenuation rule and the tools it names', () => {
+  // attenuation.ts is proved to keep the tools it names from a child; this
+  // ties its list to the tools the manager actually builds.
+  test('every subagent tool the manager builds is one the proof withholds', () => {
+    const { manager } = createTrackingManager({ tools: [] });
+    expect(names(manager.tools()).sort()).toEqual([...PROVED_UNGRANTABLE].sort());
+    expect([...PROVED_UNGRANTABLE].sort()).toEqual([...SUBAGENT_TOOL_NAMES].sort());
   });
 });

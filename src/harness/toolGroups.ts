@@ -31,8 +31,10 @@ import {
   defineTool,
   toolName,
 } from '../core/index.js';
+import { OPEN_TOOL_GROUP } from './attenuation.js';
 
-export const OPEN_TOOL_GROUP = 'open_tool_group';
+// Defined with the rule that no child is given it (attenuation.ts).
+export { OPEN_TOOL_GROUP };
 
 export interface ToolGroup {
   /** Lowercase snake_case: what the model passes to open it. */
