@@ -32,6 +32,26 @@ const chunk = (delta: Record<string, unknown>, finish: string | null = null) => 
 });
 
 describe('OpenAICompatibleProvider', () => {
+  test('a server that sends no tool call ids gets ids unique across turns', async () => {
+    const answer = () =>
+      fakeClient([
+        chunk({
+          role: 'assistant',
+          tool_calls: [{ index: 0, type: 'function', function: { name: 'look', arguments: '{}' } }],
+        }),
+        chunk({}, 'tool_calls'),
+      ]).client;
+    const opts = { model: 'm', tools: [] };
+    const first = await new OpenAICompatibleProvider(answer(), 'lmstudio').chat([], opts);
+    const second = await new OpenAICompatibleProvider(answer(), 'lmstudio').chat([], opts);
+    const [a] = first.toolCalls ?? [];
+    const [b] = second.toolCalls ?? [];
+    expect(a?.id).toBeTruthy();
+    expect(a?.id).not.toBe(b?.id);
+    // The payload sent back on the next request carries the same id.
+    expect(JSON.stringify(first.raw)).toContain(a!.id);
+  });
+
   test('LM Studio: streams reasoning_content and assembles tool-call fragments', async () => {
     const { client, requests } = fakeClient([
       chunk({ role: 'assistant', reasoning_content: 'The user' }),
