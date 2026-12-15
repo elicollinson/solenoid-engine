@@ -199,7 +199,8 @@ export function parseSkillParams(
   }
   const params: Record<string, SkillParamValue> = {};
   for (const field of fields) {
-    const value = given[field.name];
+    // Own values only: a field may be named like an object's own members (`toString`).
+    const value = Object.hasOwn(given, field.name) ? given[field.name] : undefined;
     const blank = value === undefined || value === null || value === '';
     if (blank) {
       if (field.default !== undefined) params[field.name] = field.default;
@@ -253,12 +254,13 @@ export function tallyOutputs(
   const tally: Record<string, Record<string, number>> = {};
   for (const field of skill.output ?? []) {
     if (field.kind !== 'enum') continue;
-    const counts: Record<string, number> = {};
+    // A Map, so a value named like an object's own members (`constructor`) counts from nothing.
+    const counts = new Map<string, number>();
     for (const output of outputs) {
       const value = (output as Record<string, unknown> | null)?.[field.name];
-      if (typeof value === 'string') counts[value] = (counts[value] ?? 0) + 1;
+      if (typeof value === 'string') counts.set(value, (counts.get(value) ?? 0) + 1);
     }
-    if (Object.keys(counts).length) tally[field.name] = counts;
+    if (counts.size) tally[field.name] = Object.fromEntries(counts);
   }
   return tally;
 }

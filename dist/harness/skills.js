@@ -100,7 +100,8 @@ export function parseSkillParams(skill, raw) {
     }
     const params = {};
     for (const field of fields) {
-        const value = given[field.name];
+        // Own values only: a field may be named like an object's own members (`toString`).
+        const value = Object.hasOwn(given, field.name) ? given[field.name] : undefined;
         const blank = value === undefined || value === null || value === '';
         if (blank) {
             if (field.default !== undefined)
@@ -156,14 +157,15 @@ export function tallyOutputs(skill, outputs) {
     for (const field of skill.output ?? []) {
         if (field.kind !== 'enum')
             continue;
-        const counts = {};
+        // A Map, so a value named like an object's own members (`constructor`) counts from nothing.
+        const counts = new Map();
         for (const output of outputs) {
             const value = output?.[field.name];
             if (typeof value === 'string')
-                counts[value] = (counts[value] ?? 0) + 1;
+                counts.set(value, (counts.get(value) ?? 0) + 1);
         }
-        if (Object.keys(counts).length)
-            tally[field.name] = counts;
+        if (counts.size)
+            tally[field.name] = Object.fromEntries(counts);
     }
     return tally;
 }
