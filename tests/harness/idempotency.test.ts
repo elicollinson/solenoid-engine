@@ -95,6 +95,22 @@ describe('a keyed write', () => {
     expect(log).toEqual(['a', 'a']);
   });
 
+  test('the same save in two turns is made twice, when the server numbers its call ids per turn', async () => {
+    // A server that sends no ids gets `call_<index>` (providers.ts): the same each turn.
+    const log: string[] = [];
+    const tool = withIdempotency(saver(log), new InMemoryIdempotencyStore(), scope);
+    const first = asked(['call_0', { note: 'a' }]);
+    await tool.execute({ note: 'a' }, toolContext({ toolCallId: 'call_0', messages: first }));
+    const second = [
+      ...first,
+      { role: 'tool' as const, toolCallId: 'call_0', content: '{}' },
+      ...asked(['call_0', { note: 'a' }]),
+    ];
+    expect(callPosition(second, 'call_0', 'notes_save', { note: 'a' })).toBe(2);
+    await tool.execute({ note: 'a' }, toolContext({ toolCallId: 'call_0', messages: second }));
+    expect(log).toEqual(['a', 'a']);
+  });
+
   test('a call that threw kept nothing, so it is made again', async () => {
     const log: string[] = [];
     const tool = withIdempotency(saver(log), new InMemoryIdempotencyStore(), scope);
