@@ -4,27 +4,36 @@ datatype Option<T> = None | Some(value: T)
 
 datatype CallSite = CallSite(id: string, same: bool)
 
+function countSame(calls: seq<CallSite>, n: nat): int
+  requires (0 <= n)
+  requires (n <= |calls|)
+  decreases n
+{
+  if (n == 0) then
+    0
+  else
+    (countSame(calls, (n - 1)) + (if calls[(n - 1)].same then 1 else 0))
+}
+
 method positionOf(calls: seq<CallSite>, toolCallId: Option<string>) returns (res: int)
-  ensures res >= 1
-  // The call asked about is the last with its id (ids can repeat across turns):
-  // its position is the number of identical calls up to and including it.
-  ensures toolCallId.Some? ==> forall i :: IsLast(calls, toolCallId.value, i) ==> res == Count(calls, i + 1)
-  // Not found, or no id given: after every identical call, or first.
-  ensures (toolCallId.None? || forall i :: 0 <= i < |calls| ==> !IsCall(calls, toolCallId.value, i)) ==>
-    res == (if Count(calls, |calls|) > 0 then Count(calls, |calls|) else 1)
+  ensures (res >= 1)
+  ensures forall i: nat :: ((i < |calls|) ==> calls[i].same ==> (match toolCallId { case Some(i_value) => (i_value == calls[i].id) case None => false }) ==> (forall j: nat :: ((i < j) ==> (j < |calls|) ==> !((calls[j].same && (match toolCallId { case Some(i_value) => (i_value == calls[j].id) case None => false }))))) ==> (res == countSame(calls, (i + 1))))
+  ensures ((forall i: nat :: ((i < |calls|) ==> !((calls[i].same && (match toolCallId { case Some(i_value) => (i_value == calls[i].id) case None => false }))))) ==> (res == (if (countSame(calls, |calls|) > 0) then countSame(calls, |calls|) else 1)))
 {
   var count := 0;
   var found := 0;
-  ghost var last := -1;
+  ghost var last: int := -1;
   var i_call_idx := 0;
   while i_call_idx < |calls|
     invariant (i_call_idx <= |calls|)
-    invariant count == Count(calls, i_call_idx)
-    invariant toolCallId.None? ==> found == 0 && last == -1
-    invariant -1 <= last < i_call_idx
-    invariant last == -1 ==> found == 0 && (toolCallId.Some? ==> forall i :: 0 <= i < i_call_idx ==> !IsCall(calls, toolCallId.value, i))
-    invariant last >= 0 ==> toolCallId.Some? && IsCall(calls, toolCallId.value, last) && found == Count(calls, last + 1) >= 1
-    invariant last >= 0 ==> forall j :: last < j < i_call_idx ==> !IsCall(calls, toolCallId.value, j)
+    invariant (count == countSame(calls, i_call_idx))
+    invariant (-1 <= last)
+    invariant (last < i_call_idx)
+    invariant ((last == -1) ==> ((found == 0) && forall i: nat :: ((i < i_call_idx) ==> !((calls[i].same && (match toolCallId { case Some(i_value) => (i_value == calls[i].id) case None => false }))))))
+    invariant ((last >= 0) ==> calls[last].same)
+    invariant ((last >= 0) ==> (match toolCallId { case Some(i_value) => (i_value == calls[last].id) case None => false }))
+    invariant ((last >= 0) ==> ((found == countSame(calls, (last + 1))) && (found >= 1)))
+    invariant ((last >= 0) ==> forall j: nat :: ((last < j) ==> (j < i_call_idx) ==> !((calls[j].same && (match toolCallId { case Some(i_value) => (i_value == calls[j].id) case None => false })))))
   {
     var call := calls[i_call_idx];
     CountStep(calls, i_call_idx);
@@ -42,40 +51,23 @@ method positionOf(calls: seq<CallSite>, toolCallId: Option<string>) returns (res
     }
     i_call_idx := i_call_idx + 1;
   }
-  assert toolCallId.Some? ==> forall i :: IsLast(calls, toolCallId.value, i) ==> i == last;
+  assert forall i: nat :: i < |calls| && calls[i].same && toolCallId == Some(calls[i].id) && (forall j: nat :: i < j < |calls| ==> !(calls[j].same && toolCallId == Some(calls[j].id))) ==> i == last;
   if (found > 0) {
     return found;
   }
   return (if (count > 0) then count else 1);
 }
 
-// ---- Specification (hand-written; see VERIFICATION.md) ----
-
-// How many of the first n calls are identical to the one asked about.
-ghost function Count(calls: seq<CallSite>, n: nat): nat
-  requires n <= |calls|
-{
-  if n == 0 then 0 else Count(calls, n - 1) + (if calls[n - 1].same then 1 else 0)
-}
-
-ghost predicate IsCall(calls: seq<CallSite>, id: string, i: int)
-{
-  0 <= i < |calls| && calls[i].same && calls[i].id == id
-}
-
-ghost predicate IsLast(calls: seq<CallSite>, id: string, i: int)
-{
-  IsCall(calls, id, i) && forall j :: i < j < |calls| ==> !IsCall(calls, id, j)
-}
+// ---- Lemmas (hand-written; see VERIFICATION.md) ----
 
 lemma CountStep(calls: seq<CallSite>, n: nat)
   requires n < |calls|
-  ensures Count(calls, n + 1) == Count(calls, n) + (if calls[n].same then 1 else 0)
+  ensures countSame(calls, n + 1) == countSame(calls, n) + (if calls[n].same then 1 else 0)
 {}
 
 lemma CountMono(calls: seq<CallSite>, m: nat, n: nat)
   requires m <= n <= |calls|
-  ensures Count(calls, m) <= Count(calls, n)
+  ensures countSame(calls, m) <= countSame(calls, n)
   decreases n - m
 {
   if m < n { CountMono(calls, m, n - 1); }
@@ -84,14 +76,16 @@ lemma CountMono(calls: seq<CallSite>, m: nat, n: nat)
 // An identical call is the k-th of its kind, k its position.
 lemma IdenticalCallsCountUp(calls: seq<CallSite>, i: nat)
   requires i < |calls| && calls[i].same
-  ensures Count(calls, i + 1) == Count(calls, i) + 1 >= 1
-{}
+  ensures countSame(calls, i + 1) == countSame(calls, i) + 1 >= 1
+{
+  CountMono(calls, 0, i);
+}
 
 // Two identical calls in one transcript never share a position, so never a
 // key: a task that means to make the same write twice makes it twice.
 lemma LaterIdenticalCallIsLater(calls: seq<CallSite>, i: nat, j: nat)
   requires i < j < |calls| && calls[i].same && calls[j].same
-  ensures Count(calls, i + 1) < Count(calls, j + 1)
+  ensures countSame(calls, i + 1) < countSame(calls, j + 1)
 {
   CountMono(calls, i + 1, j);
 }
@@ -102,7 +96,7 @@ lemma LaterIdenticalCallIsLater(calls: seq<CallSite>, i: nat, j: nat)
 lemma PositionIgnoresTheRest(a: seq<CallSite>, b: seq<CallSite>, n: nat)
   requires n <= |a| && n <= |b|
   requires forall k :: 0 <= k < n ==> a[k].same == b[k].same
-  ensures Count(a, n) == Count(b, n)
+  ensures countSame(a, n) == countSame(b, n)
 {
   if n > 0 { PositionIgnoresTheRest(a, b, n - 1); }
 }

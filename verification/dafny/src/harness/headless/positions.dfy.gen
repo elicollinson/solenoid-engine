@@ -4,13 +4,36 @@ datatype Option<T> = None | Some(value: T)
 
 datatype CallSite = CallSite(id: string, same: bool)
 
+function countSame(calls: seq<CallSite>, n: nat): int
+  requires (0 <= n)
+  requires (n <= |calls|)
+  decreases n
+{
+  if (n == 0) then
+    0
+  else
+    (countSame(calls, (n - 1)) + (if calls[(n - 1)].same then 1 else 0))
+}
+
 method positionOf(calls: seq<CallSite>, toolCallId: Option<string>) returns (res: int)
+  ensures (res >= 1)
+  ensures forall i: nat :: ((i < |calls|) ==> calls[i].same ==> (match toolCallId { case Some(i_value) => (i_value == calls[i].id) case None => false }) ==> (forall j: nat :: ((i < j) ==> (j < |calls|) ==> !((calls[j].same && (match toolCallId { case Some(i_value) => (i_value == calls[j].id) case None => false }))))) ==> (res == countSame(calls, (i + 1))))
+  ensures ((forall i: nat :: ((i < |calls|) ==> !((calls[i].same && (match toolCallId { case Some(i_value) => (i_value == calls[i].id) case None => false }))))) ==> (res == (if (countSame(calls, |calls|) > 0) then countSame(calls, |calls|) else 1)))
 {
   var count := 0;
   var found := 0;
+  ghost var last: int := -1;
   var i_call_idx := 0;
   while i_call_idx < |calls|
     invariant (i_call_idx <= |calls|)
+    invariant (count == countSame(calls, i_call_idx))
+    invariant (-1 <= last)
+    invariant (last < i_call_idx)
+    invariant ((last == -1) ==> ((found == 0) && forall i: nat :: ((i < i_call_idx) ==> !((calls[i].same && (match toolCallId { case Some(i_value) => (i_value == calls[i].id) case None => false }))))))
+    invariant ((last >= 0) ==> calls[last].same)
+    invariant ((last >= 0) ==> (match toolCallId { case Some(i_value) => (i_value == calls[last].id) case None => false }))
+    invariant ((last >= 0) ==> ((found == countSame(calls, (last + 1))) && (found >= 1)))
+    invariant ((last >= 0) ==> forall j: nat :: ((last < j) ==> (j < i_call_idx) ==> !((calls[j].same && (match toolCallId { case Some(i_value) => (i_value == calls[j].id) case None => false })))))
   {
     var call := calls[i_call_idx];
     if call.same {
@@ -19,6 +42,7 @@ method positionOf(calls: seq<CallSite>, toolCallId: Option<string>) returns (res
         case Some(i_toolCallId_val) =>
           if (call.id == i_toolCallId_val) {
             found := count;
+            last := i_call_idx;
           }
         case None =>
 

@@ -9,6 +9,12 @@ export interface CallSite {
     same: boolean;
 }
 /**
+ * How many of the first `n` calls are identical to the one asked about. The
+ * specification of `positionOf`, written as code so that both provers check
+ * the same contract; nothing calls it at run time.
+ */
+export declare function countSame(calls: readonly CallSite[], n: number): number;
+/**
  * The position of the call `toolCallId` among the identical calls, counting
  * from one. Ids may repeat across turns (a server that sends none is given
  * `call_<index>`), so it is the last call with that id: the current turn's.

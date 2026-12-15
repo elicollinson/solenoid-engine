@@ -5,10 +5,11 @@ Parts of this engine are formally verified with [LemmaScript](https://github.com
 The permission rules this engine applies live in `@elicollinson/solenoid-security` and are verified there (see that repository's `VERIFICATION.md`).
 
 ```bash
-scripts/verify-proofs.sh        # needs node, git, Dafny 4.11.0 and Z3 4.12.1 on PATH
+scripts/verify-proofs.sh        # Dafny: needs node, git, Dafny 4.11.0 and Z3 4.12.1 on PATH
+scripts/verify-lean.sh          # Lean: needs node, git and elan
 ```
 
-CI runs the same command (`.github/workflows/proofs.yml`) and fails if a committed generated file is out of date.
+CI runs both (`.github/workflows/proofs.yml`, with `--ci`, on pushes to and pull requests against `main`) and fails if a committed generated file is out of date. The Lean job is allowed to fail: it depends on Mathlib's prebuilt cache.
 
 ## What is proved
 
@@ -76,13 +77,15 @@ The table is tied to the code by test: the store every queue test runs on (`test
 
 ### Idempotency keys: `src/harness/headless/positions.ts`
 
-Proofs: `verification/dafny/src/harness/headless/positions.dfy` (14 obligations). A headless write's key includes its position among identical calls (same tool, same arguments) in the transcript; `callPosition` lists the transcript's calls and `positionOf` counts.
+Proofs: `verification/dafny/src/harness/headless/positions.dfy` (13 obligations), and in Lean `src/harness/headless/positions.proof.lean`. The contract is written in the TypeScript, against `countSame`, a specification function there that nothing calls at run time. A headless write's key includes its position among identical calls (same tool, same arguments) in the transcript; `callPosition` lists the transcript's calls and `positionOf` counts.
 
 | Result | Says |
 |---|---|
 | `positionOf` postconditions | The position of a call is the number of identical calls up to and including the last call with its id. A call not found, or asked about with no id, comes after every identical call, or first. Always at least one. |
 | `LaterIdenticalCallIsLater` | Two identical calls in one transcript never share a position, so never a key: a task that means to make a write twice makes it twice. |
 | `PositionIgnoresTheRest` | A position depends only on which earlier calls are identical, not on their ids or on the other calls, so the k-th identical write of a retry has the key of the first attempt's k-th. |
+
+The Lean proof checks the same postconditions and loop invariants (with three facts about `countSame` in `positions.spec.lean`); the two lemmas below it are in Dafny only. Mutations: matching only the first call with the id, or placing a missing call one further on, each break both proofs.
 
 Not covered: `canonicalJson` (an extern, as far as this proof goes: identical means equal canonical JSON) and the hash. The old first-match counting fails the first result, which is the bug below.
 
@@ -98,18 +101,50 @@ Model: `verification/dafny/models/standalone/threadReducer.dfy` (19 obligations)
 
 `tests/harness/thread-reducer.test.ts` checks the same on the real `applyEvent`: 300 random streams of 30 events each, with ids drawn the way the encoder makes them (a UUID per assistant and reasoning message, `<call>:result`, `<call>:display`). It also checks that a tool call, once in the thread, is never lost. That last property depends on the id spaces staying apart: the test fails if a result may take an assistant message's id. This is why the repeated-id fix below matters.
 
+### Lean
+
+`positionOf` is also proved in Lean 4 with Velvet, from LemmaScript's Lean backend: an independent check by a different prover with no SMT solver. `lsc gen --backend=lean` writes `positions.types.lean` and `positions.def.lean` beside the TypeScript; `positions.spec.lean` and `positions.proof.lean` are written by hand; `verification/lean/lakefile.lean` builds them. The other proved files are not ported: `checkpointLog.ts` and `attenuation.ts` keep their contracts in hand-written Dafny, so a port means restating them, and LemmaScript's Lean backend cannot yet translate `mcp/manager.ts` (`startsWith`).
+
 ## What is trusted
 
 1. **Externs.** The proofs treat `text` (`JSON.stringify(value) ?? 'null'`) in `checkpointLog.ts`, and `offerable` and `keyList` in `attenuation.ts`, as opaque functions. They do not depend on what these return: `text` is only compared with itself, and the other two only word a refusal (the differential test checks that wording).
 2. **`grantChildTools`'s cast.** The proved function, `grant`, works on the `Grantable` shape; `grantChildTools` casts its result back to the caller's own tool and group types. That is sound because `grant` only returns objects it was given (proved: "tools from the parent", "groups"), and a test checks the identity.
 3. **Models are transcriptions.** `foldBackwards`, `CheckpointFolds`/`SqliteCheckpointStore.saveSync`, and the run lifecycle are modelled by hand. For the lifecycle the store is taken to be linearizable: each `get`, `list` and `update` is one atomic step, as `InMemoryQueueStore` is and a database transaction per call would be. A change to that code needs the model checked again.
-4. **The toolchain.** LemmaScript is a tech preview. It is pinned to commit `6410615` with `verification/lemmascript.patch` applied. Dafny 4.11.0 and Z3 4.12.1 are also trusted.
+4. **The toolchain.** LemmaScript is a tech preview. It is pinned to commit `6410615` with `verification/lemmascript.patch` applied. Dafny 4.11.0 and Z3 4.12.1 are also trusted, and for the Lean proof Lean 4.35.0, Velvet 2 (pinned in `scripts/verify-lean.sh`) and Mathlib.
 
 Sanity checks: `lemma Vacuity() ensures false` does not verify against these files. A concrete log folds backwards to the expected list, and a wrong expected list is refused. In `attenuation.dfy`, four mutations of the translated code (dropping the grantable check, the read-only filter, the empty-group refusal, or the de-duplication) each fail to verify.
 
-## Not verified yet
+## Coverage
 
-Planned, in order: skill parsing and the batch summaries.
+Every source file, and the strongest thing that holds for it. **Proved**: the shipped code itself is proved against a written contract. **Modelled**: a hand-written model is proved, and tests tie it to the code. **Tested**: tests only; the figure is the share of lines `bun test --coverage` runs (December 2026). Index files that only re-export are left out.
+
+| File | Lines | Coverage | Why no more |
+|---|---|---|---|
+| `harness/attenuation.ts` | 219 | Proved (Dafny) | Contracts are hand-written Dafny; not ported to Lean. |
+| `harness/checkpointLog.ts` | 190 | Proved (Dafny); `foldBackwards` modelled | `foldBackwards` is a generator. Not ported to Lean. |
+| `harness/headless/positions.ts` | 59 | Proved (Dafny and Lean) | — |
+| `mcp/manager.ts` | 415 | `mcpToolName` proved (Dafny); rest tested, 73% | The rest connects to MCP servers. |
+| `harness/headless/queue.ts` | 1,103 | Lifecycle modelled; transitions checked in tests against the model's table; 93% | `async` coordination over a store. The stale-wake finding below is a known gap. |
+| `harness/ag-ui/reducer.ts` | 233 | Modelled, with a property test of the real code; 94% | Typed against `@ag-ui/core`'s schema types. |
+| `harness/checkpoints.ts` | 1,187 | Fold cache and `saveSync` modelled; rest tested, 85% | SQLite store and session plumbing. |
+| `harness/headless/idempotency.ts` | 106 | Counting proved through `positions.ts`; rest tested, 100% | `canonicalJson` and the hash. |
+| `harness/headless/summary.ts` | 248 | Tested, 91% | String formatting. `countsLine` leaving out `sleeping` rests on the lifecycle model's `SleepingOnlyWakes`. |
+| `harness/skills.ts` | 634 | Tested, 91% | Parsing relies on JavaScript coercion and regexes, which LemmaScript does not model. |
+| `harness/subagents.ts` | 525 | Attenuation proved through `attenuation.ts`; rest tested, 97% | Spawning and running child agents. |
+| `harness/toolGroups.ts` | 143 | Tested, 100% | Closures over tools. |
+| `core/agent.ts` | 1,331 | Tested, 95% | The model loop: streaming, tools, `async`. |
+| `core/providers.ts` | 380 | Tested, 99% | Provider SDK adapters. |
+| `harness/session.ts` | 1,022 | Tested, 96% | Session state over the store and the agent. |
+| `harness/factory.ts` | 602 | Tested, 91% | Wiring. |
+| `harness/ag-ui/encoder.ts` | 346 | Tested, 89% | Event encoding. |
+| `harness/references.ts`, `profile.ts`, `prompt.ts`, `messages.ts`, `permissions.ts` | 852 | Tested, 77% to 100% | Text and configuration handling; `permissions.ts` delegates to solenoid-security, where the rules are proved. |
+| `harness/headless/parentTools.ts`, `memory.ts`, `types.ts` | 760 | Tested, 92% to 100% | Tool definitions and an in-memory store. |
+| `core/` (rest: `errors`, `events`, `reviewer`, `signals`, `stall`, `structured`, `text`, `tools`, `tracing`), `utils/logger.ts` | 851 | Tested, 92% to 100% | Small utilities and tracing. |
+| `config/` | 391 | Tested, 81% to 100% | Environment and schema. |
+| `display/chart.ts`, `tools/chart.ts` | 267 | Tested, 69% and 98% | Chart rendering. |
+| `tools/brave-search.ts`, `tools/web-reader.ts`, `tools/web.ts`, `utils/fetch.ts` | 187 | Barely tested, 5% to 62% | Network tools. No test reaches the network; these are the least covered code in the engine. |
+
+Proved code is about 470 of 12,199 lines, plus the parts of `idempotency.ts`, `subagents.ts` and `mcp/manager.ts` that call it. The models cover the run lifecycle, the AG-UI reducer, the checkpoint fold and the fold cache. The rest is `async` coordination, I/O and text handling, where tests are the coverage.
 
 ## Code changes made for verification
 
